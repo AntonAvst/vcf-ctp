@@ -6,13 +6,17 @@ Read-only: never writes the DB, galleries or params. Every report is short
 plain text, meant to be pasted into a chat or a notes file.
 
 DEBUGGING (does the code do what it should, on real data?)
-  summary     what reconcile did per session: tracks, stitches, merges, ids by
-              source, links, flags, held gallery contributions, timeline fill
+  summary     what reconcile did per session: sampling rate, tracks, stitches,
+              merges, ids by source, links, flags, held gallery contributions,
+              timeline fill
   selfcheck   invariants across every feature: galleries == ledger rebuild,
               reid_registry mirror, identity record consistent with raw_tracks
               / manual labels / timeline / stitches / merges, match_method never
               below its evidence, synthetic ids not dangling, flags and
-              embed_mean well-formed. Prints PASS / WARN / FAIL with examples.
+              embed_mean well-formed; keypoints match schema.N_KP (and were not
+              padded from a smaller pose model); sessions tracked with the
+              params save_every; frame-count thresholds in seconds; camera zone
+              polygons inside the frame. Prints PASS / WARN / FAIL with examples.
   snapshot    write the pipeline's whole state (DB tables + galleries, minus
               timestamps) to a JSON file
   diff        compare two snapshots. Use it for:
@@ -45,16 +49,29 @@ CALIBRATION (which threshold values are right for this data?)
               different cows' tracks, and false flags on same-cow splices
   window      timeline.embed_mean_min_frames: how many frames a window mean
               needs before it reliably looks like its own cow
-  kinetic     (needs --kinetics CSV) kinetic_match.corr_threshold /
-              min_active_bins scored against the manual labels — run it once
-              the kinetics data arrives; works without running reconcile
+  boundary    cross_camera.*: Boundary Rendezvous pairings judged by labels
+              (right / wrong per match kind) and missed crossings — needs the
+              SAME cow labeled with the SAME id on both cameras of a zone pair
+  posture     vision.posture: aspect-ratio distribution per camera (where the
+              uncertain band should sit), current standing / lying / uncertain
+              shares, facing shares, and the limb-extension fallback tested on
+              frames whose box shape is unambiguous (box reshaped into the band so
+              the legs decide) with sweeps of its thresholds — runs the real
+              posture.py; its accuracy on truly ambiguous frames comes from review
+  kinetic     kinetic_match.corr_threshold / min_active_bins scored against the
+              manual labels. Kinetics are found on Drive per session the way
+              reconcile finds them (or give --kinetics CSV); sessions without
+              kinetics yet are skipped — no reconcile run needed
   all         summary + selfcheck + labels + quality + trim + cosine +
-              idswitch + window (+ kinetic with --kinetics)
+              idswitch + window + boundary + posture (+ kinetic: Drive mode or
+              --kinetics)
 
 REVIEW (things only a person watching the video can judge)
   review --export FILE   CSV queue: ID-switch flags (at switch_frame), held
                          gallery contributions, cosine / boundary / kinetic /
-                         synthetic ids, merges, a sample of stitch links, and
+                         synthetic ids, merges, a sample of stitch links,
+                         Boundary Rendezvous pairs, posture frames decided by
+                         the legs / by the box shape, facing per direction, and
                          chains with conflicting labels. Each row has the
                          display_tracks.py command that opens the video there
                          and a blank verdict column (y / n / ?).
@@ -176,7 +193,7 @@ class Ctx:
         if sid in self._frames:
             return self._frames[sid]
         has_night = "is_night" in self.cols("raw_tracks")
-        df = self.q("SELECT frame_index, temp_id, frame_datetime, x1, y1, x2, y2, cx, cy"
+        df = self.q("SELECT frame_index, temp_id, frame_datetime, x1, y1, x2, y2, cx, cy, det_conf"
                     + (", is_night" if has_night else "")
                     + " FROM raw_tracks WHERE session_id = ?", (sid,))
         df["frame_datetime"] = pd.to_datetime(df["frame_datetime"], format="mixed")
@@ -356,6 +373,126 @@ def cow_reference(tracks: list, cow: int, mode: str, exclude, cross_session: boo
     return v / max(np.linalg.norm(v), 1e-8)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Keypoints, sampling rate, cameras (shared by selfcheck / posture / review)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def schema_mod():
+    """vision_features.schema, or None if the package can't be imported."""
+    try:
+        from vision_features import schema
+        return schema
+    except Exception:
+        return None
+
+
+def kps_rows(ctx: "Ctx", sid: str, limit: int | None = 20_000) -> dict | None:
+    """Keypoint rows of one session joined to their raw_tracks box:
+    {frame_index, temp_id, K (n, width) flat x/y/v, C (n, width_c) kconf, box (n,4),
+    det_conf, is_night}. A random sample of at most `limit` rows. None if no
+    kps parquet exists."""
+    key = ("kps", sid, limit)
+    if key in ctx._embeds:
+        return ctx._embeds[key]
+    d = ctx.outputs_dir / sid
+    parts = sorted(d.glob("kps_part*.parquet")) if d.exists() else []
+    if not parts:
+        parts = sorted(ctx.outputs_dir.glob("kps_part*.parquet"))
+    frames = []
+    for p in parts:
+        k = pd.read_parquet(p)
+        if "session_id" in k.columns:
+            k = k[k["session_id"] == sid]
+        if len(k):
+            frames.append(k[["frame_index", "temp_id", "kps", "kps_kconf"]])
+    if not frames:
+        ctx._embeds[key] = None
+        return None
+    k = pd.concat(frames, ignore_index=True)
+    k = k[k["kps"].notna() & k["kps_kconf"].notna()]
+    f = ctx.frames(sid).drop_duplicates(["frame_index", "temp_id"])
+    k = k.merge(f, on=["frame_index", "temp_id"], how="inner")
+    if limit and len(k) > limit:
+        k = k.sample(limit, random_state=RNG_SEED)
+    out = {"frame_index": k["frame_index"].to_numpy(), "temp_id": k["temp_id"].to_numpy(),
+           "K": np.stack(k["kps"].values).astype(np.float32) if len(k) else np.zeros((0, 0)),
+           "C": np.stack(k["kps_kconf"].values).astype(np.float32) if len(k) else np.zeros((0, 0)),
+           "box": k[["x1", "y1", "x2", "y2"]].to_numpy(float),
+           "det_conf": k["det_conf"].to_numpy(float), "is_night": k["is_night"].to_numpy(bool)}
+    ctx._embeds[key] = out
+    return out
+
+
+def kps_integrity(K: np.ndarray, C: np.ndarray, n_kp: int) -> tuple:
+    """('ok' | 'width' | 'padded', detail). 'padded' = the array was filled to
+    n_kp keypoints by repeating the first ones (np.resize), i.e. the pose model
+    returned fewer keypoints than schema.N_KP: everything past that point is a
+    copy, and every index means something else than the schema says."""
+    if K.shape[1] != 3 * n_kp or C.shape[1] != n_kp:
+        return "width", f"stored {K.shape[1] // 3} kp (kconf {C.shape[1]}), schema N_KP={n_kp}"
+    live = K.any(axis=1)
+    if live.sum() < 20:
+        return "ok", "too few rows with keypoints to judge"
+    Kl, Cl = K[live], C[live]
+    for m in range(1, n_kp):            # model with m keypoints, padded to n_kp
+        tail, head = Kl[:, 3 * m:], Kl[:, :3 * (n_kp - m)]
+        ct, ch = Cl[:, m:], Cl[:, :n_kp - m]
+        same = (np.isclose(tail, head).all(1) & np.isclose(ct, ch).all(1)).mean()
+        if same >= 0.95:
+            return "padded", (f"the pose model returned {m} keypoints; schema says {n_kp}. "
+                              f"Keypoints {m}–{n_kp - 1} are copies of 0–{n_kp - m - 1} and every "
+                              f"index is read with the wrong meaning — posture / facing / pose "
+                              f"gallery of this session are wrong")
+    return "ok", f"{live.sum()} rows checked"
+
+
+def sampling(ctx: "Ctx", sid: str) -> dict:
+    """{'stride': frames between a track's consecutive rows (≈ save_every),
+    'fps': video frame rate, 'rows_per_s'} from raw_tracks."""
+    f = ctx.frames(sid).sort_values(["temp_id", "frame_index"])
+    g = f.groupby("temp_id")
+    dfi = g["frame_index"].diff()
+    dts = g["frame_datetime"].diff().dt.total_seconds()
+    ok = dfi > 0
+    stride = float(dfi[ok].median()) if ok.any() else float("nan")
+    fps = float((dfi[ok] / dts[ok].replace(0, np.nan)).median()) if ok.any() else float("nan")
+    return {"stride": stride, "fps": fps,
+            "rows_per_s": fps / stride if stride and stride == stride else float("nan")}
+
+
+def camera_frame_size(ctx: "Ctx", camera_id: str):
+    """(w, h) of a camera's video: video_sessions.frame_w/h, else the largest box
+    extents seen in its sessions; (None, None) if the camera has no session."""
+    if not ctx.has_table("video_sessions"):
+        return None, None
+    vs = ctx.q("SELECT * FROM video_sessions WHERE camera_id = ?", (camera_id,))
+    if vs.empty:
+        return None, None
+    if {"frame_w", "frame_h"} <= set(vs.columns) and vs.frame_w.notna().any():
+        return int(vs.frame_w.max()), int(vs.frame_h.max())
+    ext = [ctx.q("SELECT MAX(x2) w, MAX(y2) h FROM raw_tracks WHERE session_id = ?", (sid,)).iloc[0]
+           for sid in vs.session_id]
+    w = max((e.w for e in ext if pd.notna(e.w)), default=None)
+    h = max((e.h for e in ext if pd.notna(e.h)), default=None)
+    return (round(w), round(h)) if w and h else (None, None)
+
+
+FRAME_COUNT_THRESHOLDS = [   # (params path, value at save_every 1 as documented)
+    ("noise_filter.min_detections", 25), ("gallery.min_embeds", 10),
+    ("cosine_resolver.min_embeds", 5), ("vision.min_slot_frames", 3),
+    ("appearance_quality.robust_mean.min_frames_for_trim", 20),
+    ("appearance_quality.id_switch.min_frames", 20), ("timeline.embed_mean_min_frames", 5),
+    ("cross_camera.boundary_dwell_min_frames", 5),
+]
+
+
+def param(path: str):
+    v = config.params()
+    for part in path.split("."):
+        v = getattr(v, part)
+    return v
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # DEBUGGING
 # ═════════════════════════════════════════════════════════════════════════════
@@ -372,6 +509,10 @@ def cmd_summary(ctx: Ctx) -> None:
         e = ctx.embeds(sid)
         o(f"  embeddings: {len(e)} usable rows" if len(e) else
           "  embeddings: NONE found (outputs/<session>/embeds_part*.parquet)")
+        sm = sampling(ctx, sid)
+        o(f"  sampling: a row every {sm['stride']:.0f} frames at {sm['fps']:.1f} fps "
+          f"= {sm['rows_per_s']:.1f} rows/s per track  (params save_every "
+          f"{config.params().sampling.save_every})")
         if ctx.has_table("tracklet_stitches"):
             n = ctx.conn.execute("SELECT COUNT(*), COUNT(DISTINCT root_tid) FROM tracklet_stitches "
                                  "WHERE session_id=?", (sid,)).fetchone()
@@ -672,6 +813,63 @@ def cmd_selfcheck(ctx: Ctx) -> None:
             c.result("no timeline rows on resolved (deleted) synthetic ids",
                      sorted({f"{r.session_id} {r.real_id}" for r in tl.itertuples()
                              if r.real_id < 0 and int(r.real_id) not in synth}))
+
+    # ── 5. keypoints ──────────────────────────────────────────────────────────
+    o("[keypoints]")
+    sch = schema_mod()
+    if sch is None:
+        c("WARN", "keypoint checks", "vision_features.schema not importable — skipped")
+    else:
+        for sid in ctx.sessions:
+            kr = kps_rows(ctx, sid, limit=5_000)
+            if kr is None:
+                c("WARN", f"keypoints ({sid[:28]}…)", "no kps_part*.parquet")
+                continue
+            if len(kr["K"]) == 0:
+                c("WARN", f"keypoints ({sid[:28]}…)", "no rows with keypoints")
+                continue
+            status, detail = kps_integrity(kr["K"], kr["C"], sch.N_KP)
+            c({"ok": "PASS", "width": "WARN", "padded": "FAIL"}[status],
+              f"keypoints match schema N_KP={sch.N_KP} ({sid[:28]}…)", detail)
+
+    # ── 6. sampling ───────────────────────────────────────────────────────────
+    o("[sampling]")
+    se = P.sampling.save_every
+    strides = {sid: sampling(ctx, sid) for sid in ctx.sessions}
+    odd = [f"{sid}: every {v['stride']:.0f} frames" for sid, v in strides.items()
+           if v["stride"] == v["stride"] and round(v["stride"]) != se]
+    c.result(f"sessions tracked with params save_every {se}", odd, level="WARN",
+             what="session(s) tracked with another save_every — frame-count thresholds mean "
+                  "something else for them; don't mix them in one calibration")
+    rates = [v["rows_per_s"] for v in strides.values() if v["rows_per_s"] == v["rows_per_s"]]
+    if rates:
+        rps = float(np.median(rates))
+        conv = ", ".join(f"{path.split('.')[-1]} {param(path)} ≈ {param(path) / rps:.1f}s"
+                         for path, _ in FRAME_COUNT_THRESHOLDS)
+        unscaled = se > 1 and all(param(path) == v1 for path, v1 in FRAME_COUNT_THRESHOLDS)
+        c("WARN" if unscaled else "PASS", f"frame-count thresholds at {rps:.1f} rows/s",
+          ("still the save_every-1 values — each now needs " + f"{se}× more time: " if unscaled
+           else "") + conv)
+
+    # ── 7. camera zones ───────────────────────────────────────────────────────
+    o("[camera zones]")
+    from cross_camera import _point_in_polygon
+    for z in P.camera_topology:
+        for cam, poly in ((z.camera_a, z.zone_a_poly), (z.camera_b, z.zone_b_poly)):
+            name = f"zone {cam} (with {z.camera_b if cam == z.camera_a else z.camera_a})"
+            w, h = camera_frame_size(ctx, cam)
+            if w is None:
+                c("WARN", name, "no session from this camera — frame size unknown")
+                continue
+            out_pts = [list(pt) for pt in poly if not (-2 <= pt[0] <= w + 2 and -2 <= pt[1] <= h + 2)]
+            if out_pts:
+                c("FAIL", name, f"{len(out_pts)}/{len(poly)} points outside the {w}x{h} frame "
+                                f"(drawn on another resolution?)", out_pts)
+                continue
+            xs, ys = np.meshgrid(np.arange(0, w, 8), np.arange(0, h, 8))
+            cover = np.mean([_point_in_polygon(float(x), float(y), [tuple(p_) for p_ in poly])
+                             for x, y in zip(xs.ravel(), ys.ravel())])
+            c("PASS", name, f"inside {w}x{h}, covers {pct(cover)} of the frame")
 
     o(f"  ── {c.n['PASS']} pass, {c.n['WARN']} warn, {c.n['FAIL']} fail")
 
@@ -1186,16 +1384,31 @@ def cmd_window(ctx: Ctx, truth: Truth, runs_per_track: int = 30) -> None:
 
 # ── kinetic ──────────────────────────────────────────────────────────────────
 
-def cmd_kinetic(ctx: Ctx, truth: Truth, kinetics_paths: list) -> None:
+def cmd_kinetic(ctx: Ctx, truth: Truth, kinetics_paths: list | None) -> None:
+    """kinetics_paths: local CSVs, or None → per session from Drive, the way
+    reconcile finds them (drive_manager.load_collar_data, by time window)."""
     import kinetic_match as km
     o, P = ctx.out, config.params()
     o.section("KINETIC — kinetic_match.corr_threshold / min_active_bins vs manual labels")
-    kin = pd.concat([pd.read_csv(p, parse_dates=["datetime"]) for p in kinetics_paths])
-    o(f"  kinetics: {kin.AnimalId.nunique()} animals, {kin.datetime.min()} – {kin.datetime.max()}")
+    if kinetics_paths:
+        kin_all = pd.concat([pd.read_csv(p, parse_dates=["datetime"]) for p in kinetics_paths])
+        o(f"  kinetics (local): {kin_all.AnimalId.nunique()} animals, "
+          f"{kin_all.datetime.min()} – {kin_all.datetime.max()}")
+    else:
+        o("  kinetics: looked up on Drive per session (collar_data/, by time window)")
     allrec = []
     for sid in ctx.sessions:
         f = ctx.frames(sid)
         t0, t1 = f.frame_datetime.min(), f.frame_datetime.max()
+        if kinetics_paths:
+            kin = kin_all
+        else:
+            import drive_manager
+            kin = drive_manager.load_collar_data(t0.to_pydatetime(), t1.to_pydatetime(), kind="kinetic")
+            if kin is None or kin.empty:
+                o(f"  {sid}: no kinetics on Drive for {t0:%Y-%m-%d %H:%M} – {t1:%H:%M} yet — skipped")
+                continue
+            kin["datetime"] = pd.to_datetime(kin["datetime"])
         k = kin[(kin.datetime >= t0 - pd.Timedelta(hours=1)) & (kin.datetime <= t1 + pd.Timedelta(hours=1))]
         if k.empty:
             o(f"  {sid}: kinetics don't cover {t0} – {t1} — skipped")
@@ -1239,6 +1452,262 @@ def cmd_kinetic(ctx: Ctx, truth: Truth, kinetics_paths: list) -> None:
     o("  (only labeled tracks are judged; '*' = current values)")
 
 
+# ── boundary ─────────────────────────────────────────────────────────────────
+
+def _label_of(ctx: Ctx, truth: Truth, sid: str, tid) -> int | None:
+    tid = int(tid)
+    if (sid, tid) in truth.raw:
+        return truth.raw[(sid, tid)]
+    return truth.chain.get((sid, ctx.chain_map(sid).get(tid, tid)))
+
+
+def cmd_boundary(ctx: Ctx, truth: Truth) -> None:
+    """Boundary Rendezvous pairings judged by labels: needs the SAME cow
+    labeled with the SAME id in both cameras of a zone pair."""
+    o, cc = ctx.out, config.params().cross_camera
+    o.section("BOUNDARY — cross_camera.* (pairings judged by labels on both cameras)")
+    if not ctx.has_table("boundary_observations"):
+        o("  no boundary_observations table — reconcile hasn't run Boundary Rendezvous yet")
+        return
+    bo = ctx.q("SELECT * FROM boundary_observations")
+    bo = bo[bo.session_id.isin(ctx.sessions)]
+    if bo.empty:
+        o("  no boundary observations in these sessions (cows didn't dwell in a zone, or the")
+        o("  zones don't fit the frame — see selfcheck [camera zones])")
+        return
+    bo["label"] = [_label_of(ctx, truth, r.session_id, r.temp_id) for r in bo.itertuples()]
+    bo["t0"] = pd.to_datetime(bo.enter_time, format="mixed")
+    bo["t1"] = pd.to_datetime(bo.exit_time, format="mixed")
+    by_zone = bo.groupby(["zone_pair_id", "camera_id"]).size()
+    o(f"  {len(bo)} observations ({pct(bo.label.notna().mean())} labeled): "
+      + ", ".join(f"{z} @{c_} {n}" for (z, c_), n in by_zone.items()))
+    ids = set(bo.id)
+    pairs = bo[bo.partner_obs_id.notna() & bo.partner_obs_id.isin(ids)]
+    pairs = pairs[pairs.id < pairs.partner_obs_id]
+    other = bo.set_index("id")
+    o("  pairings        pairs   both labeled   right   wrong")
+    wrong_ex = []
+    for kind, g in pairs.groupby(pairs.match_kind.fillna("?")):
+        lb = g.label
+        pl = other.loc[g.partner_obs_id.astype(int), "label"].to_numpy()
+        both = lb.notna().to_numpy() & pd.notna(pl)
+        right = int((lb.to_numpy()[both] == pl[both]).sum())
+        wrong = int(both.sum() - right)
+        o(f"  {kind:<16}{len(g):>5}   {int(both.sum()):>12}   {right:>5}   {wrong:>5}")
+        for r, p_ in zip(g[both].itertuples(), pl[both]):
+            if r.label != p_:
+                pr = other.loc[int(r.partner_obs_id)]
+                wrong_ex.append(f"{r.session_id} t{r.temp_id} (cow {int(r.label)}) ↔ "
+                                f"{pr.session_id} t{pr.temp_id} (cow {int(p_)}) [{kind}]")
+    if pairs.empty:
+        o("  (no pairings yet)")
+    for ex in wrong_ex[:5]:
+        o(f"      wrong: {ex}")
+    # missed: same labeled cow in both zones of a pair within the motion window, not paired
+    pad = pd.Timedelta(seconds=cc.motion.window_pad_seconds)
+    paired = {frozenset((int(a), int(b))) for a, b in zip(pairs.id, pairs.partner_obs_id)}
+    missed = []
+    lab = bo[bo.label.notna()]
+    for zp, g in lab.groupby("zone_pair_id"):
+        cams = g.camera_id.unique()
+        if len(cams) < 2:
+            continue
+        a, b = g[g.camera_id == cams[0]], g[g.camera_id == cams[1]]
+        for ra in a.itertuples():
+            for rb in b[b.label == ra.label].itertuples():
+                if ra.t0 - pad <= rb.t1 and rb.t0 - pad <= ra.t1 \
+                        and frozenset((ra.id, rb.id)) not in paired:
+                    missed.append(f"cow {int(ra.label)}: {ra.session_id} t{ra.temp_id} "
+                                  f"{ra.t0:%H:%M:%S} ↔ {rb.session_id} t{rb.temp_id} {rb.t0:%H:%M:%S}")
+    o(f"  missed crossings (same labeled cow in both zones within ±{cc.motion.window_pad_seconds:.0f}s, "
+      f"not paired): {len(missed)}")
+    for m in missed[:5]:
+        o(f"      {m}")
+    if ctx.has_table("cross_camera_conflicts"):
+        n = ctx.conn.execute("SELECT COUNT(*) FROM cross_camera_conflicts").fetchone()[0]
+        o(f"  cross_camera_conflicts rows: {n}")
+    o(f"  → wrong pairings: raise motion.corr_threshold ({cc.motion.corr_threshold}) / "
+      f"single_cow_sanity_floor ({cc.single_cow_sanity_floor}) / conflict_confidence_gap "
+      f"({cc.conflict_confidence_gap}); many missed: check the zones, lower "
+      f"boundary_dwell_seconds ({cc.boundary_dwell_seconds}) / boundary_dwell_min_frames "
+      f"({cc.boundary_dwell_min_frames})")
+
+
+# ── posture ──────────────────────────────────────────────────────────────────
+
+LIMB_KEYS = ("min_kp_conf", "limb_extended_min_ratio_spine", "limb_folded_max_ratio_spine",
+             "limb_extended_min_ratio_bbox", "limb_folded_max_ratio_bbox", "min_limb_weight",
+             "limb_resolved_conf_scale")
+
+
+class _PostureParams:
+    """Temporarily replace vision.posture values (the real posture.py reads
+    them from config at call time)."""
+    def __init__(self, **kw):
+        self.kw = kw
+
+    def __enter__(self):
+        import dataclasses
+        P = config.params()
+        self.saved = P
+        vp = dataclasses.replace(P.vision.posture, **self.kw)
+        config._params = dataclasses.replace(P, vision=dataclasses.replace(P.vision, posture=vp))
+
+    def __exit__(self, *a):
+        config._params = self.saved
+
+
+def _posture_inputs(ctx: Ctx, cams: dict, limit: int):
+    """{camera: dict(kps (n,N_KP,3), kconf, box, det_conf, sid, frame, tid)} from
+    every session whose keypoints are intact."""
+    sch = schema_mod()
+    out, skipped = {}, []
+    for sid in ctx.sessions:
+        kr = kps_rows(ctx, sid, limit=limit)
+        if kr is None or len(kr["K"]) == 0:
+            continue
+        status, _ = kps_integrity(kr["K"], kr["C"], sch.N_KP)
+        if status != "ok":
+            skipped.append(sid)
+            continue
+        cam = cams.get(sid, sid)
+        d = out.setdefault(cam, {k: [] for k in ("kps", "kconf", "box", "det_conf", "sid", "frame", "tid")})
+        d["kps"].append(kr["K"].reshape(len(kr["K"]), sch.N_KP, 3))
+        d["kconf"].append(kr["C"]); d["box"].append(kr["box"]); d["det_conf"].append(kr["det_conf"])
+        d["sid"] += [sid] * len(kr["K"]); d["frame"].append(kr["frame_index"]); d["tid"].append(kr["temp_id"])
+    for cam, d in out.items():
+        for k in ("kps", "kconf", "box", "det_conf", "frame", "tid"):
+            d[k] = np.concatenate(d[k])
+    return out, skipped
+
+
+def _neutral_boxes(box: np.ndarray, ar: float) -> np.ndarray:
+    """Same centre and diagonal, aspect ratio set to `ar` (inside the
+    uncertain band) — the AR rule then abstains and the limb fallback decides."""
+    cx, cy = (box[:, 0] + box[:, 2]) / 2, (box[:, 1] + box[:, 3]) / 2
+    d = np.hypot(box[:, 2] - box[:, 0], box[:, 3] - box[:, 1])
+    h = d / np.sqrt(1 + ar * ar)
+    w = ar * h
+    return np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], 1)
+
+
+def cmd_posture(ctx: Ctx, limit: int = 20_000) -> None:
+    o = ctx.out
+    o.section("POSTURE — vision.posture (aspect ratio + limb-extension fallback)")
+    sch = schema_mod()
+    try:
+        from vision_features.features import extract_posture, extract_facing
+    except Exception as e:
+        o(f"  vision_features.features not importable ({e}) — skipped")
+        return
+    vp = config.params().vision.posture
+    missing = [k for k in LIMB_KEYS if not hasattr(vp, k)]
+    if missing:
+        o(f"  config has no {missing} — limb fallback sweeps skipped")
+    cams = {sid: ctx.session_info(sid).get("camera_id", sid) for sid in ctx.sessions}
+    data, skipped = _posture_inputs(ctx, cams, limit)
+    if skipped:
+        o(f"  skipped (keypoints don't match the schema — see selfcheck): {skipped}")
+    if not data:
+        o("  no session with usable keypoints")
+        return
+    P_S, P_L = sch.Posture.STANDING, sch.Posture.LYING
+    for cam, d in sorted(data.items()):
+        box = d["box"]
+        ar = (box[:, 2] - box[:, 0]) / np.maximum(box[:, 3] - box[:, 1], 1e-6)
+        n = len(ar)
+        o(f"  ── {cam}: {n} frames with keypoints")
+        # aspect-ratio distribution
+        edges = np.round(np.arange(0.3, 2.31, 0.1), 2)
+        hist, _ = np.histogram(np.clip(ar, 0.3, 2.29), edges)
+        o("     AR distribution (box w/h; | marks the uncertain band "
+          f"{vp.standing_max_ar}–{vp.lying_min_ar}):")
+        cells = []
+        for lo, hcount in zip(edges[:-1], hist):
+            mark = "|" if (lo <= vp.standing_max_ar < lo + 0.1 or lo <= vp.lying_min_ar < lo + 0.1) else " "
+            cells.append(f"{lo:.1f}{mark}{pct(hcount / n):>4}")
+        for i in range(0, len(cells), 10):
+            o("       " + "  ".join(cells[i:i + 10]))
+        sm = np.convolve(hist, np.ones(3) / 3, mode="same")
+        peaks = [i for i in range(1, len(sm) - 1) if sm[i] >= sm[i - 1] and sm[i] >= sm[i + 1] and sm[i] > 0.03 * n]
+        if len(peaks) >= 2:
+            a, b = peaks[0], peaks[-1]
+            v = a + int(np.argmin(sm[a:b + 1]))
+            # report the raw-histogram bin under each smoothed peak
+            ma = max(range(max(a - 1, 0), a + 2), key=lambda i: hist[i])
+            mb = max(range(b - 1, min(b + 2, len(hist))), key=lambda i: hist[i])
+            o(f"     two modes (≈{edges[ma]:.1f} and ≈{edges[mb]:.1f}), valley ≈{edges[v]:.1f}–{edges[v] + 0.1:.1f}"
+              f" — the uncertain band should sit around the valley")
+        else:
+            o("     no clear two-mode shape — AR alone separates standing/lying poorly here")
+        # current behaviour on the real boxes
+        res = extract_posture(kps=d["kps"], kps_kconf=d["kconf"], bbox=box, det_conf=d["det_conf"])
+        post = np.asarray(res["posture"])
+        band = (ar > vp.standing_max_ar) & (ar < vp.lying_min_ar)
+        o(f"     now: standing {pct((post == P_S).mean())}, lying {pct((post == P_L).mean())}, "
+          f"uncertain {pct((post == 0).mean())}; AR-band frames {pct(band.mean())}, of which the limb "
+          f"fallback resolves {pct((post[band] != 0).mean()) if band.any() else '—'}")
+        fac = extract_facing(kps=d["kps"], kps_kconf=d["kconf"], bbox=box, posture=post)
+        fv = pd.Series(np.asarray(fac["facing"])).map(lambda x: sch.FACING_NAMES[sch.Facing(int(x))])
+        o("     facing: " + ", ".join(f"{k} {pct(v)}" for k, v in fv.value_counts(normalize=True).items()))
+        if missing:
+            continue
+        # limb fallback vs aspect-ratio labels on frames where AR is unambiguous
+        weak = np.where(ar <= vp.standing_max_ar - 0.10, P_S, np.where(ar >= vp.lying_min_ar + 0.15, P_L, 0))
+        m = weak != 0
+        if m.sum() < 50 or (weak[m] == P_S).sum() < 10 or (weak[m] == P_L).sum() < 10:
+            o("     too few clearly standing AND clearly lying frames to test the limb fallback")
+            continue
+        nb = _neutral_boxes(box[m], (vp.standing_max_ar + vp.lying_min_ar) / 2)
+        args = dict(kps=d["kps"][m], kps_kconf=d["kconf"][m], bbox=nb, det_conf=d["det_conf"][m])
+        truth_w = weak[m]
+
+        def score(**kw):
+            with _PostureParams(**kw):
+                p_ = np.asarray(extract_posture(**args)["posture"])
+            r = p_ != 0
+            acc = float((p_[r] == truth_w[r]).mean()) if r.any() else float("nan")
+            rs = float(((p_ == P_S) & (truth_w == P_S)).sum() / max((truth_w == P_S).sum(), 1))
+            rl = float(((p_ == P_L) & (truth_w == P_L)).sum() / max((truth_w == P_L).sum(), 1))
+            return r.mean(), acc, rs, rl, p_
+
+        base = score()
+        o(f"     LIMB FALLBACK on {m.sum()} frames with an unambiguous AR "
+          f"({(truth_w == P_S).sum()} standing / {(truth_w == P_L).sum()} lying), box reshaped into the band:")
+        o(f"       now: decides {pct(base[0])}, right {pct(base[1])} of those "
+          f"(finds {pct(base[2])} of standing, {pct(base[3])} of lying)")
+
+        def grid(title, kx, kf, exts, folds):
+            o(f"       {title}: cells = decides | right   (rows {kx}, cols {kf})")
+            o("              " + "".join(f"{f_:>13.2f}" for f_ in folds))
+            outs = []
+            for e_ in exts:
+                row = []
+                for f_ in folds:
+                    if f_ >= e_:
+                        row.append(f"{'':>13}")
+                        continue
+                    r_ = score(**{kx: e_, kf: f_})
+                    outs.append(r_[4])
+                    cur = "*" if abs(e_ - getattr(vp, kx)) < 1e-9 and abs(f_ - getattr(vp, kf)) < 1e-9 else " "
+                    row.append(f"{pct(r_[0]):>5} |{pct(r_[1]):>5}{cur}")
+                o(f"       {e_:>6.2f} " + "".join(f"{c_:>13}" for c_ in row))
+            return outs
+
+        o1 = grid("spine-referenced pair", "limb_extended_min_ratio_spine", "limb_folded_max_ratio_spine",
+                  [0.5, 0.6, 0.7, 0.8, 0.9], [0.2, 0.3, 0.4, 0.5])
+        o2 = grid("bbox-referenced pair", "limb_extended_min_ratio_bbox", "limb_folded_max_ratio_bbox",
+                  [0.20, 0.25, 0.30, 0.35, 0.40], [0.06, 0.09, 0.12, 0.15, 0.18])
+        o("       min_limb_weight:  " + "   ".join(
+            f"{w_:.2f}{'*' if abs(w_ - vp.min_limb_weight) < 1e-9 else ''} → {pct(score(min_limb_weight=w_)[0])} | "
+            f"{pct(score(min_limb_weight=w_)[1])}" for w_ in (0.05, 0.10, 0.15, 0.25, 0.35)))
+        if all(np.array_equal(o1[0], x) for x in o1 + o2):
+            o("       !! every setting gave identical results — posture.py doesn't read these values "
+              "at call time (or never reaches the fallback); the sweep can't be trusted")
+    o("  (AR-clear frames are the EASY cases — this checks the fallback's direction and coverage; "
+      "its accuracy on truly ambiguous frames comes from the review queue: posture_limb_*)")
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # REVIEW
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1256,6 +1725,18 @@ def _first_frame(ctx: Ctx, sid: str, tids) -> int | None:
     return int(fr.min()) if len(fr) else None
 
 
+def _frame_at(ctx: Ctx, sid: str, tid, when) -> int | None:
+    """frame_index of track tid (or its chain) closest to datetime `when`."""
+    f = ctx.frames(sid)
+    cmap = ctx.chain_map(sid)
+    members = {int(tid)} | {t for t, root in cmap.items() if root == int(tid)}
+    g = f[f.temp_id.isin(members)]
+    if g.empty:
+        return None
+    i = (g.frame_datetime - pd.Timestamp(when)).abs().idxmin()
+    return int(g.loc[i, "frame_index"])
+
+
 def cmd_review_export(ctx: Ctx, truth: Truth, path: str, per_category: int) -> None:
     rng = np.random.default_rng(RNG_SEED)
     rows = []
@@ -1269,7 +1750,7 @@ def cmd_review_export(ctx: Ctx, truth: Truth, path: str, per_category: int) -> N
                      "time": str(t.iloc[0]) if len(t) else "", "question": question,
                      "detail": detail,
                      "command": f'python3 display_tracks.py --video "{info.get("video_path", "?")}" '
-                                f'--start {max(0, (frame or 0) - 50)}',
+                                f'--start {max(0, (frame or 0) - (0 if cat.startswith(("posture", "facing")) else 50))}',
                      "verdict": "", "note": ""})
 
     def sample(df):
@@ -1324,6 +1805,60 @@ def cmd_review_export(ctx: Ctx, truth: Truth, path: str, per_category: int) -> N
                 _first_frame(ctx, r.session_id, [r.loser_tid]),
                 f"y = t{r.loser_tid} is the same cow as t{r.prev_tid} just before it",
                 f"gap {r.gap_s:.1f}s, dist {r.dist:.2f}")
+    # boundary pairings: is it the same cow on both cameras?
+    if ctx.has_table("boundary_observations"):
+        bo = ctx.q("SELECT * FROM boundary_observations")
+        ids = bo.set_index("id")
+        pr = bo[bo.session_id.isin(sess) & bo.partner_obs_id.notna() & bo.partner_obs_id.isin(bo.id)]
+        pr = pr[pr.id < pr.partner_obs_id]
+        for r in sample(pr).itertuples():
+            q_ = ids.loc[int(r.partner_obs_id)]
+            fr = _frame_at(ctx, r.session_id, r.temp_id, r.enter_time)
+            other_cmd = ""
+            if q_.session_id in ctx.sessions or ctx.session_info(q_.session_id):
+                f_other = _frame_at(ctx, q_.session_id, q_.temp_id, q_.enter_time) or 0
+                other_cmd = (f'python3 display_tracks.py --video '
+                             f'"{ctx.session_info(q_.session_id).get("video_path", "?")}" --start {max(0, f_other - 50)}')
+            add("boundary_pair", r.session_id, [r.temp_id], r.match_animal_id, fr,
+                f"y = t{r.temp_id} here and t{q_.temp_id} in {q_.session_id} are the same cow",
+                f"{r.match_kind}; other side: {other_cmd}")
+
+    # posture / facing frames — only the video can say whether these are right
+    sch = schema_mod()
+    try:
+        from vision_features.features import extract_posture, extract_facing
+    except Exception:
+        extract_posture = None
+    if sch is not None and extract_posture is not None:
+        vp = config.params().vision.posture
+        cams = {sid: ctx.session_info(sid).get("camera_id", sid) for sid in sess}
+        data, _ = _posture_inputs(ctx, cams, limit=20_000)
+        for cam, d in data.items():
+            box = d["box"]
+            ar = (box[:, 2] - box[:, 0]) / np.maximum(box[:, 3] - box[:, 1], 1e-6)
+            post = np.asarray(extract_posture(kps=d["kps"], kps_kconf=d["kconf"], bbox=box,
+                                              det_conf=d["det_conf"])["posture"])
+            fac = np.asarray(extract_facing(kps=d["kps"], kps_kconf=d["kconf"], bbox=box,
+                                            posture=post)["facing"])
+            band = (ar > vp.standing_max_ar) & (ar < vp.lying_min_ar)
+            groups = []
+            for pv in (sch.Posture.STANDING, sch.Posture.LYING):
+                nm = sch.POSTURE_NAMES[pv]
+                groups.append((f"posture_limb_{nm}", band & (post == pv),
+                               f"y = the cow is {nm.upper()} (decided from the legs; box shape was ambiguous)"))
+                groups.append((f"posture_ar_{nm}", ~band & (post == pv),
+                               f"y = the cow is {nm.upper()} (decided from the box shape)"))
+            for fv in (sch.Facing.LEFT, sch.Facing.RIGHT, sch.Facing.TOWARD, sch.Facing.AWAY):
+                nm = sch.FACING_NAMES[fv]
+                groups.append((f"facing_{nm}", fac == fv, f"y = the cow faces {nm.upper()}"))
+            for cat, mask, question in groups:
+                idx = np.where(mask)[0]
+                if len(idx) > per_category:
+                    idx = rng.choice(idx, per_category, replace=False)
+                for i in idx:
+                    add(cat, d["sid"][i], [int(d["tid"][i])], None, int(d["frame"][i]), question,
+                        f"{cam}, box w/h {ar[i]:.2f} — judge THIS frame only")
+
     for sid, root, labs in truth.conflicts:
         tids = [t for v in labs.values() for t in v]
         add("label_conflict", sid, tids, None, _first_frame(ctx, sid, tids),
@@ -1388,16 +1923,19 @@ def main() -> None:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["summary", "selfcheck", "snapshot", "diff", "labels",
                                         "quality", "trim", "cosine", "idswitch", "window",
-                                        "kinetic", "review", "all"])
+                                        "boundary", "posture", "kinetic", "review", "all"])
     ap.add_argument("files", nargs="*", help="diff: two snapshot files")
     ap.add_argument("--session", action="append", default=None,
                     help="limit to these session_ids (repeatable; default all)")
     ap.add_argument("--truth", choices=["manual", "kinetic", "all"], default="manual")
-    ap.add_argument("--kinetics", action="append", default=None, help="kinetics CSV (repeatable)")
+    ap.add_argument("--kinetics", action="append", default=None,
+                    help="local kinetics CSV (repeatable); default: found on Drive per session, "
+                         "like reconcile (not with --db)")
     ap.add_argument("--out", default=None, help="also write the report (or snapshot) to this file")
     ap.add_argument("--export", default=None, help="review: write the queue CSV here")
     ap.add_argument("--ingest", default=None, help="review: read verdicts from this CSV")
-    ap.add_argument("--per_category", type=int, default=20, help="review: max rows per category")
+    ap.add_argument("--per_category", type=int, default=20,
+                    help="review: max rows per category (posture / facing: per camera)")
     ap.add_argument("--max_error", type=float, default=0.02,
                     help="cosine: wrong-id rate allowed when suggesting a threshold")
     ap.add_argument("--max_pairs", type=int, default=300, help="idswitch: splices per kind")
@@ -1437,8 +1975,8 @@ def main() -> None:
             ap.error("review needs --export FILE or --ingest FILE")
         cmd_review_export(ctx, truth, args.export, args.per_category)
     elif cmd == "kinetic":
-        if not args.kinetics:
-            ap.error("kinetic needs --kinetics CSV")
+        if not args.kinetics and args.db:
+            ap.error("with --db (offline), kinetic needs --kinetics CSV")
         cmd_kinetic(ctx, truth, args.kinetics)
     else:
         steps = {"summary": [lambda: cmd_summary(ctx)],
@@ -1448,11 +1986,13 @@ def main() -> None:
                  "trim": [lambda: cmd_trim(ctx, truth)],
                  "cosine": [lambda: cmd_cosine(ctx, truth, args.max_error)],
                  "idswitch": [lambda: cmd_idswitch(ctx, truth, args.max_pairs)],
-                 "window": [lambda: cmd_window(ctx, truth)]}
+                 "window": [lambda: cmd_window(ctx, truth)],
+                 "boundary": [lambda: cmd_boundary(ctx, truth)],
+                 "posture": [lambda: cmd_posture(ctx)]}
         if cmd == "all":
             todo = [f for k in ("summary", "selfcheck", "labels", "quality", "trim", "cosine",
-                                "idswitch", "window") for f in steps[k]]
-            if args.kinetics:
+                                "idswitch", "window", "boundary", "posture") for f in steps[k]]
+            if args.kinetics or not args.db:     # Drive mode: look kinetics up per session
                 todo.append(lambda: cmd_kinetic(ctx, truth, args.kinetics))
         else:
             todo = steps[cmd]

@@ -380,6 +380,21 @@ def register_session(conn, session_id, video_path, camera_id, start_dt, end_dt="
     conn.commit()
 
 
+def _pose_kpt_count(model) -> "int | None":
+    """Keypoints per instance of an Ultralytics pose model (its kpt_shape), or
+    None if it can't be read (then the per-frame check is the only guard)."""
+    for get in (lambda m: m.model.yaml["kpt_shape"],
+                lambda m: m.model.kpt_shape,
+                lambda m: m.model.model[-1].kpt_shape):
+        try:
+            ks = get(model)
+            if ks:
+                return int(ks[0])
+        except Exception:
+            continue
+    return None
+
+
 # ── Incremental Parquet writers ───────────────────────────────────────────────
 # Open the file before the loop; flush one row-group per commit_every interval.
 # Memory stays bounded to one batch at a time rather than the full run.
@@ -786,7 +801,6 @@ def process_video(video_path: "Path", args, dm, db_path: "Path",
     tracker_cfg  = config.tracker_path()
 
     crop_occurrence    = defaultdict(int)
-    warned_kp_mismatch = False
     embed_row_counter  = 0
     kps_row_counter    = 0
     windows_since_flush = 0
@@ -997,9 +1011,11 @@ def process_video(video_path: "Path", args, dm, db_path: "Path",
                     xy = k.xy[0].cpu().numpy()
                     sc = k.conf[0].cpu().numpy() if k.conf is not None else None
                     Kn = xy.shape[0]
-                    if Kn != N_KP and not warned_kp_mismatch:
-                        log(f"Warning: pose model returned {Kn} kps, expected {N_KP}")
-                        warned_kp_mismatch = True
+                    if Kn != N_KP:
+                        # never pad/truncate: the indices would all mean something else
+                        raise RuntimeError(
+                            f"pose model returned {Kn} keypoints, schema N_KP = {N_KP} — stopping "
+                            f"before writing mismatched keypoints (see models.pose in params.yaml)")
                     vis = (np.where(sc >= P.pose.kp_conf_thresh, 2, 1).astype(int)
                            if sc is not None else np.ones(Kn, dtype=int) * 2)
                     cx1, cy1, cx2, cy2 = used_boxes[i]
@@ -1018,8 +1034,9 @@ def process_video(video_path: "Path", args, dm, db_path: "Path",
                 kps_mean = None; kps_arr = None; kconf_arr = None
                 if kps_flat_list[j] is not None:
                     kps_mean  = kps_mean_list[j]
-                    kps_arr   = np.resize(np.array(kps_flat_list[j],  np.float32), (N_KP * 3,))
-                    kconf_arr = np.resize(np.array(kps_kconf_list[j], np.float32), (N_KP,))
+                    # exact shapes — np.resize would silently repeat values to fill
+                    kps_arr   = np.asarray(kps_flat_list[j],  np.float32).reshape(N_KP * 3)
+                    kconf_arr = np.asarray(kps_kconf_list[j], np.float32).reshape(N_KP)
                 mask_poly_json = None
                 if mask_writer is not None and mask_polys is not None and j < len(mask_polys):
                     poly = mask_polys[j]
@@ -1266,6 +1283,18 @@ def main():
     if pose_path is not None:
         log(f"  pose         : {pose_path}")
         pose_model = YOLO(str(pose_path)); pose_model.fuse()
+        # The pose model must produce exactly schema.N_KP keypoints: the Parquet
+        # columns are N_KP wide and every consumer reads keypoints by KP index,
+        # so a model from another keypoint scheme would write data whose indices
+        # all mean something else. Refuse to start instead.
+        n_model = _pose_kpt_count(pose_model)
+        if n_model is not None and n_model != N_KP:
+            raise SystemExit(
+                f"pose model {pose_path} has {n_model} keypoints, but "
+                f"vision_features/schema.py N_KP = {N_KP}. Point models.pose at a {N_KP}-keypoint "
+                f"model, or set models.pose: null to track without pose until it is ready.")
+        log(f"  pose kpts    : {n_model if n_model is not None else 'unknown (checked per frame)'}"
+            f"  (schema N_KP={N_KP})")
     else:
         log("  pose         : none (models.pose is null)")
     log(f"  device       : {device}")

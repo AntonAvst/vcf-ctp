@@ -625,9 +625,9 @@ button { background:#45475a; color:#cdd6f4; border:none; padding:8px 18px;
          font-size:13px; cursor:pointer; border-radius:4px; }
 button:hover { background:#585b70; }
 button.active { background:#a6e3a1; color:#1e1e2e; }
-.abtn { background:#89b4fa; color:#1e1e2e; font-weight:bold; border-radius:4px;
-        padding:6px 14px; cursor:pointer; border:none; }
-.abtn.sel { background:#a6e3a1; }
+#animalSel { background:#313244; color:#cdd6f4; border:1px solid #45475a; border-radius:4px;
+             padding:6px 10px; font-size:13px; min-width:160px; cursor:pointer; }
+#animalSel:focus { outline:1px solid #89b4fa; }
 #clock { color:#89b4fa; font-weight:bold; margin-left:auto; font-size:13px; }
 #ffLabel { color:#cdd6f4; font-size:13px; }
 #qbtn   { color:#f38ba8; }
@@ -651,12 +651,14 @@ button.active { background:#a6e3a1; color:#1e1e2e; }
       <button id="copyBtn" onclick="copySession()">📋 Copy</button>
     </div>
     <div id="animalRow">
-      <span style="color:#6c7086;font-size:12px;">Animal ID:</span>
-      <!-- buttons injected by JS -->
+      <label for="animalSel" style="color:#6c7086;font-size:12px;">Animal ID:</label>
+      <select id="animalSel" onchange="selectAnimal(this.value)">
+        <option value="">Loading…</option>
+      </select>
     </div>
     <div id="sensorImg">
       <img id="simg" src="" alt="select an animal" style="display:none">
-      <span id="noSensor" style="color:#6c7086;font-size:13px;">← select an animal to see sensor data</span>
+      <span id="noSensor" style="color:#6c7086;font-size:13px;">↑ select an animal to see sensor data</span>
     </div>
   </div>
 </div>
@@ -697,25 +699,32 @@ function copySession(){
   }
 }
 
-// ── populate animal buttons ──────────────────────────────────────────────────
+// ── populate animal dropdown ─────────────────────────────────────────────────
 fetch('/api/animals').then(r=>r.json()).then(aids=>{
-  const row = document.getElementById('animalRow');
+  const sel = document.getElementById('animalSel');
+  sel.innerHTML = '';
+  const ph = document.createElement('option');
+  ph.value = '';
+  ph.textContent = aids.length ? `— select (${aids.length}) —` : 'No sensor data';
+  sel.appendChild(ph);
   aids.forEach(aid=>{
-    const b = document.createElement('button');
-    b.className='abtn'; b.textContent=aid; b.id='abtn_'+aid;
-    b.onclick=()=>selectAnimal(aid);
-    row.appendChild(b);
+    const o = document.createElement('option');
+    o.value = aid; o.textContent = aid;
+    sel.appendChild(o);
   });
+  sel.disabled = aids.length === 0;
+}).catch(()=>{
+  const sel = document.getElementById('animalSel');
+  sel.innerHTML = '<option value="">Failed to load IDs</option>';
+  sel.disabled = true;
 });
 
 function selectAnimal(aid){
-  selectedAid = aid;
-  document.querySelectorAll('.abtn').forEach(b=>b.classList.remove('sel'));
-  const btn = document.getElementById('abtn_'+aid);
-  if(btn) btn.classList.add('sel');
-  document.getElementById('noSensor').style.display='none';
-  document.getElementById('simg').style.display='block';
-  refreshSensor();
+  selectedAid = aid || null;
+  const show = !!selectedAid;
+  document.getElementById('noSensor').style.display = show ? 'none' : 'inline';
+  document.getElementById('simg').style.display    = show ? 'block' : 'none';
+  if(show) refreshSensor();
 }
 
 function refreshSensor(){

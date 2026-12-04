@@ -26,7 +26,7 @@ models:
 
 # ── Stage 1: detection / tracking (track_and_dump.py) ────────────────────────
 detection:
-  imgsz: 960
+  imgsz: 736
   conf: 0.25                # detection confidence threshold
   iou: 0.45                 # NMS IoU threshold
   tracker: bytetrack.yaml   # bare name → config/<name>; ultralytics tracker config
@@ -99,10 +99,36 @@ noise_filter:
                             # scale down if save_every is raised)
 
 kinetic_match:
-  corr_threshold: 0.7       # min Pearson r, camera displacement ↔ ΔKineticsCountR
-  min_active_bins: 3        # min active kinetics bins to score a pair
-  min_temp_id_frames: 0.10  # min fraction of frames a temp_id must appear in
-  activity_pct: 0.25        # a bin is "active" if delta >= this percentile
+  # Collar ↔ camera identity matcher (kinetic_match.py). Each collar sample
+  # defines its own time window (previous sample → this one, per animal, so
+  # no shared bin grid and no phase error); a track's speed over that window
+  # is correlated with the collar signal over the animal's windows.
+  signal: behavior          # behavior: ~90 s f_1_2/f_2_3/v samples · kinetic: ~15 min ΔKineticsCountR
+  min_temp_id_frames: 0.10  # min fraction of the session's frames a temp_id must appear in
+  step_seconds: 2.0         # track positions are median-pooled into steps this long before
+                            # measuring path length (suppresses detection jitter)
+  max_step_gap_s: 4.0       # consecutive steps further apart than this are a gap, not motion
+  min_window_coverage: 0.5  # a collar window counts only if the track covers this fraction of it
+  detrend: diff             # diff: correlate sample-to-sample CHANGES (removes the slow
+                            # herd-wide trend and the strong autocorrelation of levels) · none
+  max_offset_s: 90.0        # also try camera↔collar clock offsets up to ± this (s): the
+                            # labelled June 17 tracks peaked 60–75 s off zero, and r drops
+                            # to ~0 half a collar window (45 s) from the peak
+  offset_step_s: 15.0
+  min_samples: 20           # min paired collar windows (after detrend) to score a pair at all
+  corr_threshold: 0.35      # PROVISIONAL — min r of the best candidate
+  min_margin: 0.10          # PROVISIONAL — best r must beat the runner-up by this
+  max_p: 0.01               # permutation p of the best r: the same track compared at the
+                            # wrong time (n_null circular time shifts), max over all
+                            # candidates and lags each time — corrects for candidate count.
+                            # Synthetic test (farm 350 collars): 0.05 → 5% of accepted ids
+                            # wrong, 0.01 → 1.2%, for ~10% fewer correct ids
+  n_null: 199               # number of time shifts; 1/(n_null+1) is the smallest possible p
+  min_null_shift_minutes: 10  # null shifts are at least this far from the true alignment
+  behavior_weights:         # activity = Σ weight × (feature z-scored per animal over the session)
+    f_1_2: 0.0              # within-animal r with log ΔR on farm 350, 2026-06-17 06–08:
+    f_2_3: -1.0             #   f_1_2 −0.13, f_2_3 −0.61, v +0.42; v − f_2_3 → 0.68
+    v: 1.0
 
 gallery:
   # Galleries are updated ONCE per run, after every identity step, with each

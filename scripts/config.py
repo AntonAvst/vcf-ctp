@@ -135,11 +135,29 @@ class NoiseFilter:
 
 
 @dataclass(frozen=True)
+class BehaviorWeights:
+    f_1_2: float
+    f_2_3: float
+    v: float
+
+
+@dataclass(frozen=True)
 class KineticMatch:
-    corr_threshold: float
-    min_active_bins: int
+    signal: str
     min_temp_id_frames: float
-    activity_pct: float
+    step_seconds: float
+    max_step_gap_s: float
+    min_window_coverage: float
+    detrend: str
+    max_offset_s: float
+    offset_step_s: float
+    min_samples: int
+    corr_threshold: float
+    min_margin: float
+    max_p: float
+    n_null: int
+    min_null_shift_minutes: float
+    behavior_weights: BehaviorWeights
 
 
 @dataclass(frozen=True)
@@ -503,7 +521,8 @@ def _validate_params(p: Params) -> None:
         ("detection.conf", p.detection.conf), ("detection.iou", p.detection.iou),
         ("pose.conf", p.pose.conf), ("pose.kp_conf_thresh", p.pose.kp_conf_thresh),
         ("kinetic_match.min_temp_id_frames", p.kinetic_match.min_temp_id_frames),
-        ("kinetic_match.activity_pct", p.kinetic_match.activity_pct),
+        ("kinetic_match.min_window_coverage", p.kinetic_match.min_window_coverage),
+        ("kinetic_match.max_p", p.kinetic_match.max_p),
         ("gallery.ema_alpha", p.gallery.ema_alpha),
         ("gallery.synthetic_merge_alpha", p.gallery.synthetic_merge_alpha),
         ("session.night_fraction", p.session.night_fraction),
@@ -517,6 +536,26 @@ def _validate_params(p: Params) -> None:
         ("vision.posture.limb_resolved_conf_scale", p.vision.posture.limb_resolved_conf_scale),
     ]:
         _unit(v, where)
+
+    km = p.kinetic_match
+    if km.signal not in ("behavior", "kinetic"):
+        raise ConfigError(f"kinetic_match.signal: must be behavior or kinetic, got {km.signal!r}")
+    if km.detrend not in ("diff", "none"):
+        raise ConfigError(f"kinetic_match.detrend: must be diff or none, got {km.detrend!r}")
+    if km.step_seconds <= 0 or km.max_step_gap_s < km.step_seconds:
+        raise ConfigError("kinetic_match: need 0 < step_seconds <= max_step_gap_s")
+    if km.max_offset_s < 0 or km.offset_step_s <= 0 or km.min_samples < 3 or km.n_null < 1:
+        raise ConfigError("kinetic_match: need max_offset_s >= 0, offset_step_s > 0, "
+                          "min_samples >= 3, n_null >= 1")
+    if not -1.0 <= km.corr_threshold <= 1.0 or not 0.0 <= km.min_margin <= 2.0:
+        raise ConfigError("kinetic_match: corr_threshold must be in [-1, 1], min_margin in [0, 2]")
+    if km.min_null_shift_minutes <= 0:
+        raise ConfigError("kinetic_match.min_null_shift_minutes: must be > 0")
+    bw = km.behavior_weights
+    if km.signal == "behavior" and bw.f_1_2 == bw.f_2_3 == bw.v == 0:
+        raise ConfigError("kinetic_match.behavior_weights: all zero — no behavior signal")
+    if 1.0 / (km.n_null + 1) > km.max_p:
+        raise ConfigError(f"kinetic_match: n_null={km.n_null} can never give p <= max_p={km.max_p}")
 
     for h, where in [(p.session.night_start_hour, "session.night_start_hour"),
                      (p.session.night_end_hour, "session.night_end_hour")]:
