@@ -10,7 +10,7 @@
 #   operations        assign_identity --assign/--remove/--list/--note/--run_reconcile,
 #                     drive_manager <command>, gallery_ledger <command>, pipeline_check <command>,
 #                     calving_ledger_ingest --file/--farm/
-#                     --overwrite, match_identity --tracks/--kinetics/--output/--scores_json
+#                     --overwrite, match_identity --tracks/--behavior/--kinetics/--candidates/--output/--scores_json
 #   safety one-shots  --dry_run, --bypass_upload_check
 #   config override   --params my_params.yaml
 #
@@ -50,6 +50,8 @@ metrics_export:
 storage:
   rclone_remote: thesis_google_drive        # from `rclone listremotes`
   drive_folder: vcf_ctp_data                # Drive root = <remote>:<folder>
+  collar_folder: raw_data/collar_data       # collar CSVs, inside drive_folder, kept under the
+                                            # farm's export names (see drive_manager.py)
   local_root: ~/thesis_workspace/vcf-ctp/data
   buffer_dir: ~/thesis_workspace/vcf-ctp/.buffer
   max_attempts: 5                           # upload attempts before 'abandoned'

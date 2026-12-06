@@ -419,6 +419,7 @@ class MetricsExportCli:
 class StorageCli:
     rclone_remote: str
     drive_folder: str
+    collar_folder: str          # collar CSVs, relative to drive_folder
     local_root: str
     buffer_dir: str
     max_attempts: int
@@ -722,6 +723,10 @@ def _validate_cli(c: Cli) -> None:
         raise ConfigError("track_and_dump.min_crop_wh must be [W, H] integers")
     if t.crop_every < 1:
         raise ConfigError("track_and_dump.crop_every must be >= 1")
+    cf = c.storage.collar_folder
+    if not cf.strip("/") or cf.startswith("/") or ":" in cf or ".." in Path(cf).parts:
+        raise ConfigError(f"storage.collar_folder: a folder inside drive_folder, like "
+                          f"raw_data/collar_data — got {cf!r}")
 
 
 # ═════════════════════════════════════════════════════════════════════════════

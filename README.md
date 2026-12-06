@@ -25,7 +25,7 @@ Two YAML files hold every setting; scripts keep no defaults of their own.
 - Threshold sweep without touching the main file: any script `--params config/params_strict.yaml`. Only params can be swapped; `cli.yaml` is fixed at `config/cli.yaml` because `drive_manager` reads `storage:` at import.
 - Values are read when a function runs, never at import, so `--params` always takes effect.
 - Relative paths resolve against `scripts/`; `detection.tracker` as a bare name resolves to `config/` (where `bytetrack.yaml` / `botsort.yaml` live).
-- **Command-line flags that remain:** inputs (`--source`, `--video`, `--session_id`, `--session`), operations (`assign_identity --assign/--remove/--list/--note/--run_reconcile`, `drive_manager <command>`, ledger `--file/--farm/--overwrite`, `gallery_ledger <command>`, `match_identity --tracks/--kinetics/--output/--scores_json`), one-shot safety switches (`--dry_run`, `--bypass_upload_check` — deliberately never settable in a file), and `--params`.
+- **Command-line flags that remain:** inputs (`--source`, `--video`, `--session_id`, `--session`), operations (`assign_identity --assign/--remove/--list/--note/--run_reconcile`, `drive_manager <command>`, ledger `--file/--farm/--overwrite`, `gallery_ledger <command>`, `match_identity --tracks/--behavior/--kinetics/--candidates/--output/--scores_json`), one-shot safety switches (`--dry_run`, `--bypass_upload_check` — deliberately never settable in a file), and `--params`.
 - **Reproducibility:** every session stores the exact params file it ran with on Drive — `outputs/<session_id>/params_track.yaml` (written by `track_and_dump.py`) and `params_reconcile.yaml` (rewritten on every reconcile run, since reconcile can be re-run with different params later). `processing_log.csv` has a `params_hash` column (short sha256 of the file); older logs are upgraded in place on the next flush.
 
 ---
@@ -44,6 +44,7 @@ Two YAML files hold every setting; scripts keep no defaults of their own.
 |---|---|---|
 | `rclone_remote` | `thesis_google_drive` | `RCLONE_REMOTE` |
 | `drive_folder` | `vcf_ctp_data` | `DRIVE_ROOT` = `thesis_google_drive:vcf_ctp_data` |
+| `collar_folder` | `raw_data/collar_data` | `DRIVE_COLLAR_PREFIX` — collar CSVs, inside `drive_folder` |
 | `local_root` | `~/thesis_workspace/vcf-ctp/data` | `LOCAL_ROOT` |
 | `buffer_dir` | `~/thesis_workspace/vcf-ctp/.buffer` | `BUFFER_DIR` |
 | `max_attempts` | 5 | `MAX_ATTEMPTS` |
@@ -66,8 +67,8 @@ dm.get_kinetics_path(filename)                     # → local collar_data/<file
 dm.get_video_path(path)                            # pass-through — validates local file exists
 dm.write_file(local_path, drive_rel_dest)          # upload with retry + buffer on failure
 dm.remove_stale_remote_files(drive_rel_dir, keep, patterns)  # delete matching Drive files not in keep
-dm.find_collar_files(start_dt, end_dt, "kinetic")  # → list of local paths overlapping session
-dm.load_collar_data(start_dt, end_dt, "kinetic")   # → merged DataFrame of all matching CSVs
+dm.find_collar_files(start_dt, end_dt, "kinetic")  # → local day caches of the files overlapping the window
+dm.load_collar_data(start_dt, end_dt, "kinetic")   # → that window's rows (± 30 min) from every matching file
 dm.mark_dirty(flag, session_id)                    # set flag before writing
 dm.mark_clean(flag)                                # set flag after successful upload
 dm.check_flag(flag)                                # raises DriveNotSyncedError if dirty
@@ -81,25 +82,29 @@ python3 drive_manager.py status                          # Drive connection, dir
 python3 drive_manager.py retry-buffer                    # upload all buffered files
 python3 drive_manager.py pull-db                         # pull DB from Drive to local
 python3 drive_manager.py list-sessions                   # list session folders on Drive
-python3 drive_manager.py upload-kinetics /path/to/dir/   # batch-upload kinetics CSVs
-python3 drive_manager.py upload-behavior /path/to/dir/   # batch-upload behavior CSVs
+python3 drive_manager.py upload-kinetics /path/to/dir/   # upload kinetic CSVs (names kept)
+python3 drive_manager.py upload-behavior /path/to/dir/   # upload behavior CSVs (names kept)
 python3 drive_manager.py clear-flag      db|parquet|gallery   # emergency manual flag clear
 ```
 
-**Collar CSV batch upload** (`upload-kinetics` / `upload-behavior`):
-- Accepts a directory path — processes all `.csv` files found
-- Skips files with fewer than 2 data lines
-- Scans each file and renames it on upload:
-  `kinetic_data_s<YYYY_MM_DD-HH_MM_SS>-e<YYYY_MM_DD-HH_MM_SS>__<id1>_<id2>_....csv`
-  `behavior_data_s<YYYY_MM_DD-HH_MM_SS>-e<YYYY_MM_DD-HH_MM_SS>__<id1>_<id2>_....csv`
-- Start/end timestamps derived from the earliest and latest `datetime` values in the file
-- Animal IDs sorted ascending, joined with `_`
+**Collar files on Drive** — `vcf_ctp_data/raw_data/collar_data/` (`storage.collar_folder`), kept under the farm's own export names. Files can be dropped there by hand in the Drive web page; nothing renames them. The name is what discovery reads, so it must fit one of:
+- `<kind>_data_<farm>_<YYYYMMDD>_<HHMM>-<HHMM>.csv` — one day, clock range, both ends inclusive (`kinetic_data_farm350_20260617_0600-0800.csv`; an end before the start crosses midnight)
+- `<kind>_data_<farm>_<YYYYMMDD>_<YYYYMMDD>.csv` — date range, both dates inclusive (`behavior_data_farm350_20260901_20261021.csv`)
+
+`<kind>` is `kinetic` or `behavior`. A CSV whose name fits neither is listed in the log and ignored.
 
 **Collar auto-discovery** (`find_collar_files` / `load_collar_data`):
-- Called automatically by `reconcile.py` and `track_and_dump.py` (there is no manual kinetics-path flag)
-- Lists `collar_data/` on Drive, parses `s/e` timestamps from filenames, keeps files whose window overlaps the session window
-- Pulls matching files to local `collar_data/` (skips if already present)
-- Merges all matching files into a single DataFrame, deduplicating rows by `(AnimalId, datetime)`
+- Called automatically by `reconcile.py` and `pipeline_check.py kinetic` (there is no manual collar-path flag)
+- Lists the collar folder on Drive and keeps the files of the asked kind whose name window overlaps the session window ± 30 min (`COLLAR_LOAD_PAD`: the matcher's first collar window starts at the sample before the session, and the Sensor Sequencer needs the kinetic reading before its first bin)
+- **Day cache:** an export can be several GB (farm 350 Sep–Oct behavior: 2.77 GB), so the first time a file is needed it is downloaded once, split into one Parquet file per day under local `collar_data/<csv stem>/<YYYY-MM-DD>.parquet`, and the CSV is deleted. Later sessions read only the days they touch (0.1 s instead of minutes). Measured on a 342 MB / 5.3 M-row file: 8 s to split, ~430 MB peak memory (the CSV is streamed in 1 M-row chunks), cache ≈ 1/5 of the CSV size. `_source.json` in the cache records the Drive file size it was built from; a file replaced on Drive (different size) is downloaded and split again
+- Columns are checked when the cache is built: a file named as one kind that lacks that kind's columns is skipped with a warning
+- Merges the window's rows from every matching file, deduplicating by `(AnimalId, datetime)`
+
+**Collar upload** (`upload-kinetics DIR` / `upload-behavior DIR`) — optional, for uploading from the PC instead of the Drive web page:
+- Takes every `.csv` in DIR whose name fits the formats above and says this kind; others are skipped with the reason (so one folder holding both kinds can be passed to both commands)
+- Checks only the header, the first 1000 rows and the last line, so multi-GB files are fine: required columns present, datetimes parse, first/last row inside the name's window ± 1 day (outside → warning)
+- Same name and size already on Drive → skipped; same name, different size → replaces the Drive copy (a re-export)
+- Transfer timeouts scale with file size (at least ~0.5 MB/s assumed)
 
 **Dirty flags — what they block:**
 
@@ -170,7 +175,7 @@ Reconcile thresholds are no longer passed by `track_and_dump.py` — reconcile r
 - Called automatically by `track_and_dump.py`, or run manually per session
 - Pulls canonical DB and gallery files from Drive via `drive_manager` before processing
 - Checks `db`, `parquet`, and `gallery` dirty flags at entry — aborts if any are dirty (unless `--bypass_upload_check`)
-- Collar CSVs (kinetics + behavior) auto-discovered from Drive by matching session time window — no `--kinetics` needed
+- Collar CSVs (kinetics + behavior) auto-discovered from Drive by matching session time window — no `--kinetics` needed; both are passed to the Kinetic Matcher, which uses the one `kinetic_match.signal` names
 - Syncs DB and updated gallery `.npy` files back to Drive after completion
 - Steps in order: A (kinetic match) → A.5 (merge manual overrides) → B (gallery builder) → C (cosine resolver) → A.6 (resolve duplicate assignments) → D (sensor sequencer) → B-vision (vision feature extractor) → E (write to DB)
 - Imports `vision_features` package for the Vision Feature Extractor step — the `vision_features/` folder must be in the same directory
@@ -181,7 +186,7 @@ Reconcile thresholds are no longer passed by `track_and_dump.py` — reconcile r
 |---|---|---|
 | Tracklet Stitching | `stitching.enabled` / `max_gap_s` / `max_dist` / `dist_per_s` / `end_window_s` / `max_size_ratio` / `ambiguity_margin` | true / 8.5 / 0.5 / 0.05 / 1.0 / 1.5 / 0.15 |
 | Noise Filter | `noise_filter.min_duration_s` / `min_detections` | 2.0 / 25 |
-| Kinetic Matcher | `kinetic_match.corr_threshold` / `min_active_bins` / `min_temp_id_frames` / `activity_pct` | 0.7 / 3 / 0.10 / 0.25 |
+| Kinetic Matcher | `kinetic_match.signal` / `min_temp_id_frames` / `min_samples` / `corr_threshold` / `min_margin` / `max_p` / `max_offset_s` (+ `step_seconds`, `max_step_gap_s`, `min_window_coverage`, `detrend`, `offset_step_s`, `n_null`, `min_null_shift_minutes`, `behavior_weights`) | behavior / 0.10 / 20 / 0.35 / 0.10 / 0.01 / 90 |
 | Shared time grid | `timeline.bin_minutes` (matcher, Sensor Sequencer, vision windows) / `embed_mean_min_frames` (timeline `embed_mean`) | 15 / 5 |
 | Camera mode (read per row from `raw_tracks.is_night`, set by track_and_dump.py) | `camera_mode.chroma_tol` / `color_pixel_frac` / `debounce_seconds` / `sample_stride` | 6 / 0.05 / 2.0 / 8 |
 | Legacy is_night fallback — only rows with NULL `is_night` (tracked before per-frame detection) | `session.night_start_hour` / `night_end_hour` / `night_fraction` | 20 / 6 / 0.5 |
@@ -302,115 +307,40 @@ vision_features/
 
 ---
 
-### `kinetic_match.py` — the one Kinetic Matcher implementation
-- Kinetic matching: bbox centroid displacement ↔ collar ΔKineticsCountR
-- Stable temp_ids only (≥ `min_temp_id_frames` of the session's frames); Pearson r per pair over the animal's active `timeline.bin_minutes` bins (≥ `max(min_active_bins, 2)` of them); greedy one-to-one assignment by r above `corr_threshold`
-- `match(tracks, kinetics)` → `KineticMatchResult` (assignment, per-temp_id r, full score table, stable temp_ids, bins, warnings). No logging — callers decide what to print.
-- Used by reconcile.py's Kinetic Matcher step and by `match_identity.py`, so both give identical results for the same data and params
+### `kinetic_match.py` — the one collar matcher implementation
+- Matches temp_ids to collar AnimalIds by correlating each track's **speed** with each collar's **activity** over time. `kinetic_match.signal` picks the collar data:
+  - `behavior` (default): ~90 s samples; activity = Σ `behavior_weights` × per-animal z-score of f_1_2 / f_2_3 / v (default v − f_2_3: within-animal r 0.68 with ΔKineticsCountR on farm 350). The features are per-window values, not cumulative counters
+  - `kinetic`: ~15 min samples; activity = ΔKineticsCountR between readings
+- Stable temp_ids only (≥ `min_temp_id_frames` of the session's frames). Track positions are median-pooled into `step_seconds` steps; path length / covered time is the speed
+- **Per-animal windows, no shared bin grid:** collar sample i covers (t[i−1], t[i]] of its own animal, and the track's speed is measured over exactly that window (counts only if the track covers ≥ `min_window_coverage` of it). Removes the old 15-min grid's phase error and its dropped first bin
+- Pearson r per (temp_id, AnimalId) over the paired windows after `detrend: diff` (sample-to-sample changes — removes the slow herd-wide trend and the strong autocorrelation of levels), best over camera↔collar clock offsets up to ±`max_offset_s` in `offset_step_s` steps (the labeled June 17 tracks peaked 60–75 s off zero). Needs ≥ `min_samples` pairs
+- A track's best AnimalId is accepted only if r ≥ `corr_threshold`, it beats the runner-up by ≥ `min_margin`, and its **permutation p** ≤ `max_p`: the same track compared at `n_null` wrong times (circular shifts ≥ `min_null_shift_minutes`), max over every candidate and offset each time — so the test accounts for how many collars were tried. Then greedy one-to-one, highest r first
+- `match(tracks, kinetics=None, behavior=None, candidates=None)` → `KineticMatchResult` (assignment, r per assigned temp_id, every scored pair, per-track `track_stats` with best / runner-up / margin / p / offset / reason, stable temp_ids, warnings). `candidates` = AnimalIds that can be in view (a pen roster); None scores every collar in the data. `bins` is always None now. No logging — callers decide what to print
+- Synthetic test (real farm 350 collar signals, 928 candidates): 1.2% of accepted matches wrong at `max_p` 0.01; 115-min tracks matched 37–100% of the time depending on how closely their motion follows the collar signal, 15-min tracks never (< `min_samples`)
+- Used by reconcile.py's Kinetic Matcher step, `match_identity.py` and `pipeline_check.py kinetic`, so all give identical results for the same data and params
 
 ### `match_identity.py`
-- Thin standalone CLI over `kinetic_match.match()` for exported CSVs: prints the correlation matrix, score table and assignments, writes `tracks.csv` + an `animal_id` column
+- Thin standalone CLI over `kinetic_match.match()` for exported CSVs: prints the per-track table (best cow, runner-up, margin, p, reason), the top candidates and the assignments, writes `tracks.csv` + an `animal_id` column
 - Does not use drive_manager — never touches the DB; reads CSVs passed directly as arguments
-- `run(tracks_path, kinetics_path)` → (assignment, scores) for library use
-- Standalone CLI: `python3 match_identity.py --tracks tracks.csv --kinetics ... --output ... [--scores_json ...] [--params ...]`
+- `run(tracks_path, kinetics_path="", behavior_path="", candidates=None)` → (assignment, scores) for library use
+- Standalone CLI: `python3 match_identity.py --tracks tracks.csv --behavior behavior_data_X.csv [--kinetics kinetic_data_X.csv] [--candidates 8361,8446,... | roster.txt] --output ... [--scores_json ...] [--params ...]`
 
----
-
-### `assign_identity.py`
-- Manual identity assignment tool — use when kinetics data is unavailable or doesn't cover the video window
-- Pulls canonical DB from Drive via `drive_manager` at startup; checks `db` dirty flag
-- Syncs DB back to Drive after writing assignments
-- Writes assignments to a `manual_assignments` table in SQLite; reconcile.py merges these in Manual Merge, with manual overriding kinetic on conflict
-- Warns when a temp_id already has a different id from the last reconcile run (any non-manual source, read from `session_assignments`)
-- Can optionally call `reconcile.py` directly after writing (`--run_reconcile`), with the thresholds from `params.yaml` (or `--params`) — no threshold flags of its own
-- Accepts `--bypass_upload_check` to proceed when DB flag is dirty
-- Key operations:
-
-```bash
-# Assign temp_ids manually after watching display_tracks.py
-python3 assign_identity.py --session ... \
-    --assign 2:7507  1:6366  71:7513 \
-    --note "manual — no kinetics coverage for Dec 21" \
-    --run_reconcile
-
-# List current assignments for a session
-python3 assign_identity.py --session ... --list
-
-# Remove a specific temp_id assignment
-python3 assign_identity.py --session ... --remove 71
-```
-
-
----
-
-### `calving_ledger_ingest.py`
-- Ingests a farm's calving ledger file (.xlsx or .csv) into `calving_ledger` + `calving_features`
-- Pulls canonical DB from Drive via `drive_manager` at startup; syncs back after writing
-- Farm-specific parsing is fully isolated in adapter classes — the orchestrator never contains farm logic
-- Idempotent: skips already-ingested events by default (keyed on `real_id + calving_dt`); `--overwrite` to replace
-- `--dry_run` parses and validates without touching the DB — works with no Drive connection
-- Auto-migrates schema: any extra column returned by an adapter triggers `ALTER TABLE ADD COLUMN`
-
-**Adapter structure:**
-```
-scripts/
-  calving_ledger_ingest.py      ← orchestrator
-  adapters/
-    __init__.py
-    base_adapter.py             ← abstract base: load_and_parse() → canonical DataFrame
-    gazit_adapter.py            ← Gazit farm parsing logic
-```
-
-**`BaseAdapter` contract** — every adapter implements one method:
-```python
-def parse(self, df_raw: pd.DataFrame, source_file: str) -> pd.DataFrame:
-    # returns canonical DataFrame with real_id, calving_dt, outcome,
-    # parity, n_calves (required) + any subset of nullable feature cols
-```
-
-**Gazit-specific parsing rules** (in `gazit_adapter.py`, nowhere else):
-
-| Rule | Value |
-|---|---|
-| Date format | Excel serial + time fraction → datetime |
-| `n_calves >= 2` | → `Twin` (overrides all other rules) |
-| `קשה` (hard) | → `Assisted` |
-| `קלה` (easy) | → `Unassisted` |
-| `ללא התערבות` (no intervention) | → `Unassisted` |
-| "הפוכה" in notes | → `is_breech = True` |
-
-**Adding a new farm:**
-1. Create `adapters/my_farm_adapter.py`, subclass `BaseAdapter`, set `FARM_NAME`
-2. Implement `parse()` with that farm's column names and outcome vocabulary
-3. Add one entry to `ADAPTERS` dict in `calving_ledger_ingest.py`
-
-**CLI flags:**
-
-| Flag | Default | Purpose |
-|---|---|---|
-| `--file` | required | Path to ledger file (.xlsx or .csv) |
-| `--farm` | *(auto from filename)* | Farm identifier — e.g. `gazit` |
-| `--dry_run` | off | Parse + validate only, no DB writes, no Drive needed |
-| `--overwrite` | off | Replace existing rows (default: skip) |
-| `--bypass_upload_check` | off | Skip dirty-flag check |
-
----
 
 ## Sensor Data
 
 ### `behavior_data_*.csv`
 - Columns: AnimalId, datetime, f_1_2, f_2_3, v
 - Interval: ~90 seconds
-- Proprietary collar-derived behavioral features
-- Upload with: `python3 drive_manager.py upload-behavior /path/to/dir/`
-- Auto-discovered per session from Drive by time-window overlap
+- Proprietary collar-derived behavioral features; per-window values (not cumulative). The Kinetic Matcher's default signal
+- On Drive in `raw_data/collar_data/` under the farm's export name (see Collar files on Drive); optionally uploaded with `python3 drive_manager.py upload-behavior /path/to/dir/`
+- Auto-discovered per session from Drive by the time window in the file name
 
 ### `kinetic_data_*.csv`
 - Columns: AnimalId, datetime, KineticsCountX, KineticsCountY, KineticsCountZ, KineticsCountR
 - Interval: ~15 minutes
 - Cumulative accelerometer counts; deltas computed for matching and features
-- Upload with: `python3 drive_manager.py upload-kinetics /path/to/dir/`
-- Auto-discovered per session from Drive by time-window overlap
+- On Drive in `raw_data/collar_data/` under the farm's export name; optionally uploaded with `python3 drive_manager.py upload-kinetics /path/to/dir/`
+- Auto-discovered per session from Drive by the time window in the file name
 
 ---
 
@@ -434,7 +364,7 @@ def parse(self, df_raw: pd.DataFrame, source_file: str) -> pd.DataFrame:
 | **Collar Candidate Selector** | Given `session.start_dt` / `session.end_dt`, filter to AnimalIds with ΔKineticsCountR above threshold. Cows not in the pen are automatically excluded — no manual roster needed. | *(was Step 0)* |
 | **Tracklet Stitching** | Join a cow's track fragments across short tracker dropouts (`tracklet_stitch.py`), by position, box size and timing only — no appearance, so detector-independent. A link A → B needs B to start after A's last frame (never on screen together) within `max_gap_s`, A's end and B's start (median box centre over `end_window_s`) within `max_dist + dist_per_s × gap` box sizes, and similar box sizes. Greedy one-to-one by distance → chains; ambiguous links (a rival within `ambiguity_margin`) and links joining two different manual assignments are skipped. Each chain is renamed to its first temp_id; links are recorded in `tracklet_stitches`. Raw temp_ids read back from storage are renamed the same way (embeds, the extractor via `merge_map`, cross_camera's motion tier via the table, and `session_assignments` has a row for every raw fragment so display_tracks shows the id). Calibrated by cutting gaps into ~700 real long tracks with all other tracks left in place: 90% of ≤3 s and 83% of 5–8 s dropouts rejoined, 1.4–3.4% wrong links. Velocity extrapolation was tested and gave no gain. On June 16 it joined 716 fragments on cam26 (3,032 → 2,316 temp_ids) and 101 on cam33_6. | — |
 | **Noise Filter** | Drop noise-level temp_ids before any identity step (after stitching, so fragments get joined first): lasting < `noise_filter.min_duration_s` or with < `min_detections` rows. Manually assigned temp_ids are exempt. Dropped temp_ids leave tracks, embeds, and the extractor's pose galleries (TempPoseGallery would otherwise turn each into a match target for later sessions); rows stay in `raw_tracks`. On the June 16 sessions this removed 14–68% of temp_ids but 0.4–6% of detections. | — |
-| **Kinetic Matcher** | bbox centroid displacement ↔ ΔR · Pearson r · greedy one-to-one → temp_id ↔ AnimalId (`kinetic_match.py`, shared with `match_identity.py`) | *(was Step A)* |
+| **Kinetic Matcher** | track speed ↔ collar activity per collar window (behavior f_1_2/f_2_3/v by default, or ΔR) · Pearson r with clock-offset search · margin + permutation test · greedy one-to-one → temp_id ↔ AnimalId (`kinetic_match.py`, shared with `match_identity.py`) | *(was Step A)* |
 | **Manual Merge** | Load `manual_assignments` from DB; manual overrides kinetic on conflict | *(was Step A.5)* |
 | **Appearance Quality** | Weight per detection for every step that pools embeddings (`appearance_quality.py`): 0 below `min_px` box size (sqrt(w·h)), rising linearly to 1 at `full_px`; × `edge_weight` when the box touches the frame border (frame size from `video_sessions.frame_w/frame_h`; skipped when unknown). Weight-0 frames are dropped from the embeddings; every `min_embeds` / `min_slot_frames` threshold counts effective frames (sum of weights). A track's mean embedding is also outlier-trimmed (`appearance_quality.robust_mean`): frames whose cosine to the preliminary mean falls more than `trim_mad_k` robust SDs (1.4826 × MAD) below the median are dropped, at most `max_trim_frac` of the effective frames, only for tracks with ≥ `min_frames_for_trim`. Never used for positions or kinetics. | — |
 | **Gallery preview** | In memory only: stored flat galleries plus this session's manual/kinetic ids blended in, so the Cosine Resolver can match a fragment to a cow confirmed earlier in the same session. Nothing saved. | *(was Step B)* |
@@ -666,7 +596,8 @@ indices 4/5/6/7 instead of 2/3/4/5.
 ## Typical Workflow
 
 ```bash
-# 0. First-time setup — upload collar CSVs to Drive once
+# 0. Collar CSVs: put the farm's exports in Drive vcf_ctp_data/raw_data/collar_data/
+#    under their own names (web page), or upload from the PC:
 python3 drive_manager.py upload-kinetics ~/thesis_workspace/raw_data/CollarData/
 python3 drive_manager.py upload-behavior ~/thesis_workspace/raw_data/CollarData/
 
@@ -706,7 +637,7 @@ python3 calving_ledger_ingest.py \
 python3 config.py
 
 # 6a. Debug + calibrate (see Testing & Calibration)
-python3 pipeline_check.py all --out report.txt              # [--session S] [--truth manual|kinetic|all] [--kinetics X.csv]
+python3 pipeline_check.py all --out report.txt              # [--session S] [--truth manual|kinetic|all] [--behavior X.csv]
 python3 pipeline_check.py review --export queue.csv         # then fill 'verdict', and: review --ingest queue.csv
 
 # 6b. Review gallery contributions held by the drift gate, and ID-switch flags
@@ -735,7 +666,7 @@ One read-only tool for three jobs; every report is short plain text (paste it in
 
 **Calibration — ground truth is pluggable (`--truth manual | kinetic | all`)**
 - Now: manual labels (`assign_identity.py --assign`) on the long tracks of a few sessions — no reconcile needed for labels. A chain whose fragments carry different labels is reported (wrong stitch link or wrong label).
-- When kinetics arrive: `kinetic` scores the Kinetic Matcher against the manual labels (`corr_threshold`, `min_active_bins`) without running reconcile. Kinetics are found on Drive per session exactly as reconcile finds them (`drive_manager.load_collar_data`, by time window); sessions without kinetics yet are skipped, so `all` simply starts reporting this section once the files are uploaded (`drive_manager upload-collar`). `--kinetics X.csv` uses a local file instead (required with `--db`). After reconcile runs, `--truth kinetic` / `all` uses kinetic ids as extra ground truth, and `labels` lists manual-vs-kinetic disagreements.
+- `kinetic` scores the collar matcher (`kinetic_match.py`, the configured signal) against the labels without running reconcile: per labeled stable track, where the true cow ranks among the collars, the best candidate with its r / margin / p, and right / wrong / rejected; then a sweep of `corr_threshold` × `min_margin` × `max_p`. Collar data is found on Drive per session exactly as reconcile finds it (`drive_manager.load_collar_data`, by time window); sessions without it are skipped. `--behavior X.csv` / `--kinetics X.csv` use local files instead (required with `--db`). After reconcile runs, `--truth kinetic` / `all` uses kinetic ids as extra ground truth, and `labels` lists manual-vs-kinetic disagreements.
 - `quality` (no labels) `min_px` / `full_px` / `edge_weight`: per box-size bin, how often a frame is closer to its own track (out-of-sample: the other half of the track) than to every track on screen at the same time. Win rate is averaged per track; bins with < 5 tracks never drive a suggestion.
 - `trim` (no labels) robust mean: trimmed share per track, tracks hitting the cap, and (with labels) whether trimming moves tracks toward their cow.
 - `cosine` — `cosine_resolver.threshold`, `gallery.cosine_gate` margins, `drift_gate_cosine`: labeled tracks scored against per-cow references from OTHER tracks, cross-session (the real case) and any-other-track.
@@ -768,7 +699,7 @@ One read-only tool for three jobs; every report is short plain text (paste it in
 14. **Pose-conditioned 8-slot gallery** — 8 slots per cow per modality = {standing, lying} × {left, right, toward, away}. Only high-confidence classified frames contribute to each slot. Cosine resolver queries exact slot first, then degrades gracefully to posture-level then flat. Galleries build up progressively — early sessions use flat fallback; discrimination improves automatically as slots populate.
 15. **Synthetic IDs for unresolved cows** — when a temp_id matches another temp_id cross-session but no real_id is known yet, reconcile.py mints a negative synthetic id (from `synthetic_id_counter.npy`). The synthetic id propagates consistently until a later run gives one of its tracks a real AnimalId from a trusted source (manual, kinetic or boundary — not appearance alone); the Synthetic id resolution step then folds it into that cow everywhere (timeline rows of every session, identity record, pose history). This used to sit inside the Cosine Resolver, where it could never trigger.
 16. **Drive as single source of truth** — all structured data lives on Google Drive (`thesis_google_drive:vcf_ctp_data`). Local disk is a write buffer only. drive_manager.py enforces this via dirty flags that block read scripts from running against stale Drive data.
-17. **Collar CSVs auto-discovered by time window** — reconcile.py and track_and_dump.py call `load_collar_data()` which lists Drive's `collar_data/`, parses `s/e` timestamps from canonical filenames, and merges all overlapping files. No `--kinetics` argument needed in normal operation.
+17. **Collar CSVs auto-discovered by time window** — reconcile.py calls `load_collar_data()`, which lists Drive's `raw_data/collar_data/` and reads the time window from each file's own export name (no renaming on upload — the farm's names are kept); big exports are split into a local per-day cache once. Overlapping files are merged and deduplicated. No `--kinetics` argument needed in normal operation. (Before Dec 2026, upload renamed files to `<kind>_data_s<start>-e<end>__...` in `collar_data/`; that folder and those names are no longer read.)
 18. **Batch processing with single model load** — track_and_dump.py accepts a directory as `--source`. Models and DB are loaded once; `process_video()` is called per file. A `processing_log.csv` on Drive records every video processed, its outcome, and performance metrics.
 19. **Pluggable calving ledger adapters** — each farm's ledger format is parsed by a dedicated `BaseAdapter` subclass. Farm-specific column names, date formats, language of outcome values, and derivation rules are fully isolated in the adapter. The orchestrator (`calving_ledger_ingest.py`) only calls `parse()`. Adding a new farm = one new file in `adapters/`, zero changes elsewhere.
 20. **Calving features split from ground truth** — `calving_ledger` holds only the label (outcome + identity + datetime). `calving_features` holds all model input features keyed on `event_id`. The two tables evolve independently: new farms can introduce new feature columns via auto-migration without touching existing rows or code.
@@ -854,7 +785,7 @@ One read-only tool for three jobs; every report is short plain text (paste it in
       qa_masks/                             # optional — only if save_masks; QA/visualization
         masks_part*.parquet                 #   only, NEVER uploaded to Drive, read by display_tracks.py draw_masks
     reid_gallery/                           # pulled from Drive before reconcile
-    collar_data/                            # local copies of auto-discovered collar CSVs
+    collar_data/                            # per-day Parquet caches of collar CSVs: <csv stem>/<YYYY-MM-DD>.parquet
   .buffer/                                  # LOCAL only — never uploaded
     db_sync_status.json                     # dirty flag for DB
     parquet_sync_status.json                # dirty flag for parquet files
@@ -884,9 +815,9 @@ thesis_google_drive:vcf_ctp_data/           # Google Drive (source of truth)
     temp_gallery_pose_day.npy
     temp_gallery_pose_night.npy
     synthetic_id_counter.npy
-  collar_data/
-    kinetic_data_s<start>-e<end>__<ids>.csv
-    behavior_data_s<start>-e<end>__<ids>.csv
+  raw_data/collar_data/                     # storage.collar_folder — farm export names kept
+    kinetic_data_<farm>_<YYYYMMDD>_<HHMM>-<HHMM>.csv
+    behavior_data_<farm>_<YYYYMMDD>_<YYYYMMDD>.csv
   models/
     cow_detector/best.pt
     cow_pose/best.pt
@@ -972,5 +903,5 @@ raw_data/videos/                            # LOCAL ONLY — never synced
   - [ ] Tracker mask-IoU — still box-IoU only (ByteTrack/BoT-SORT default); only worth escalating if ID-switch rate is still bad after the segmentation swap, per original plan
   - [ ] Coat-pattern fingerprinting
   - [ ] fp16/explicit-device optimization?
-  - [ ] **Collar data — handle overlapping files on upload** (`drive_manager.py` → `_cmd_upload_collar`):
+  - [ ] **Collar data — overlapping files** (overlapping rows are already deduplicated at load by `(AnimalId, datetime)`; what remains is avoiding duplicate storage):
   - [ ] When two CSV files cover the same animals and overlapping time windows (e.g. an export was re-run with a wider date range), the current upload creates separate files on Drive with different names but partially duplicate data. Need to detect overlap on upload and decide a strategy — options include: merge rows and re-export as a single file with the combined time range, skip files whose entire window is already covered by an existing Drive file, or flag for manual review and skip. Overlapping files are identified by matching animal ID sets and intersecting `[s_timestamp, e_timestamp]` ranges parsed from the canonical filename.

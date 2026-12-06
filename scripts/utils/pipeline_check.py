@@ -58,13 +58,16 @@ CALIBRATION (which threshold values are right for this data?)
               frames whose box shape is unambiguous (box reshaped into the band so
               the legs decide) with sweeps of its thresholds — runs the real
               posture.py; its accuracy on truly ambiguous frames comes from review
-  kinetic     kinetic_match.corr_threshold / min_active_bins scored against the
-              manual labels. Kinetics are found on Drive per session the way
-              reconcile finds them (or give --kinetics CSV); sessions without
-              kinetics yet are skipped — no reconcile run needed
+  kinetic     the collar matcher (kinetic_match.py, signal from params) scored
+              against the labels: where each labeled cow ranks among the
+              collars, what the matcher accepted, and how corr_threshold /
+              min_margin / max_p would change that. Collar data is found on
+              Drive per session the way reconcile finds it (or give
+              --behavior / --kinetics CSV); sessions without it are skipped —
+              no reconcile run needed
   all         summary + selfcheck + labels + quality + trim + cosine +
               idswitch + window + boundary + posture (+ kinetic: Drive mode or
-              --kinetics)
+              --behavior / --kinetics)
 
 REVIEW (things only a person watching the video can judge)
   review --export FILE   CSV queue: ID-switch flags (at switch_frame), held
@@ -87,7 +90,7 @@ Usage:
     python3 pipeline_check.py all [--session S ...] [--truth manual] [--out report.txt]
     python3 pipeline_check.py snapshot --out before.json
     python3 pipeline_check.py diff before.json after.json
-    python3 pipeline_check.py kinetic --kinetics kinetic_data_X.csv [--session S]
+    python3 pipeline_check.py kinetic [--session S]   (offline: --db X.db --behavior behavior_data_X.csv)
     python3 pipeline_check.py review --export queue.csv   |   review --ingest queue.csv
 """
 
@@ -1384,72 +1387,107 @@ def cmd_window(ctx: Ctx, truth: Truth, runs_per_track: int = 30) -> None:
 
 # ── kinetic ──────────────────────────────────────────────────────────────────
 
-def cmd_kinetic(ctx: Ctx, truth: Truth, kinetics_paths: list | None) -> None:
-    """kinetics_paths: local CSVs, or None → per session from Drive, the way
-    reconcile finds them (drive_manager.load_collar_data, by time window)."""
+def cmd_kinetic(ctx: Ctx, truth: Truth, kinetics_paths: list | None,
+                behavior_paths: list | None = None) -> None:
+    """The collar matcher scored against labels. Collar data: local CSVs for
+    the configured signal, or None → per session from Drive, the way reconcile
+    finds it (drive_manager.load_collar_data, by time window)."""
     import kinetic_match as km
     o, P = ctx.out, config.params()
-    o.section("KINETIC — kinetic_match.corr_threshold / min_active_bins vs manual labels")
-    if kinetics_paths:
-        kin_all = pd.concat([pd.read_csv(p, parse_dates=["datetime"]) for p in kinetics_paths])
-        o(f"  kinetics (local): {kin_all.AnimalId.nunique()} animals, "
-          f"{kin_all.datetime.min()} – {kin_all.datetime.max()}")
+    kp = P.kinetic_match
+    sig = kp.signal
+    o.section(f"KINETIC — collar matcher (kinetic_match.signal: {sig}) vs labels")
+    o(f"  current: corr_threshold {kp.corr_threshold}, min_margin {kp.min_margin}, "
+      f"max_p {kp.max_p}, min_samples {kp.min_samples}, max_offset_s ±{kp.max_offset_s:g}")
+    local = behavior_paths if sig == "behavior" else kinetics_paths
+    if local:
+        data_all = pd.concat([pd.read_csv(p) for p in local], ignore_index=True)
+        data_all["datetime"] = pd.to_datetime(data_all["datetime"], format="ISO8601")
+        o(f"  {sig} data (local): {data_all.AnimalId.nunique()} animals, "
+          f"{data_all.datetime.min()} – {data_all.datetime.max()}")
     else:
-        o("  kinetics: looked up on Drive per session (collar_data/, by time window)")
-    allrec = []
+        o(f"  {sig} data: looked up on Drive per session (by time window)")
+    rows = []
     for sid in ctx.sessions:
         f = ctx.frames(sid)
         t0, t1 = f.frame_datetime.min(), f.frame_datetime.max()
-        if kinetics_paths:
-            kin = kin_all
+        if local:
+            data = data_all[(data_all.datetime >= t0 - pd.Timedelta(minutes=30))
+                            & (data_all.datetime <= t1 + pd.Timedelta(minutes=30))]
         else:
             import drive_manager
-            kin = drive_manager.load_collar_data(t0.to_pydatetime(), t1.to_pydatetime(), kind="kinetic")
-            if kin is None or kin.empty:
-                o(f"  {sid}: no kinetics on Drive for {t0:%Y-%m-%d %H:%M} – {t1:%H:%M} yet — skipped")
-                continue
-            kin["datetime"] = pd.to_datetime(kin["datetime"])
-        k = kin[(kin.datetime >= t0 - pd.Timedelta(hours=1)) & (kin.datetime <= t1 + pd.Timedelta(hours=1))]
-        if k.empty:
-            o(f"  {sid}: kinetics don't cover {t0} – {t1} — skipped")
+            data = drive_manager.load_collar_data(t0.to_pydatetime(), t1.to_pydatetime(), kind=sig)
+        if data is None or data.empty:
+            o(f"  {sid}: no {sig} data for {t0:%Y-%m-%d %H:%M} – {t1:%H:%M} — skipped")
             continue
         cmap = ctx.chain_map(sid)
         tr = f.assign(temp_id=f.temp_id.map(lambda t: cmap.get(int(t), int(t))))
-        stable = km.stable_temp_ids(tr, P.kinetic_match.min_temp_id_frames)
-        tr = tr[tr.temp_id.isin(stable)]
-        bins = km.make_bins(tr.frame_datetime, P.timeline.bin_minutes)
-        cam = km.camera_displacement_per_bin(tr, bins)
-        kd = km.kinetics_delta_per_bin(kin, bins)
+        res = km.match(tr, kinetics=data if sig == "kinetic" else None,
+                       behavior=data if sig == "behavior" else None)
         labs = {root: rid for (s_, root), rid in truth.chain.items() if s_ == sid}
-        missing = sorted({r for r in labs.values()} - set(kin.AnimalId))
-        o(f"  {sid}: {len(stable)} stable tracks ({sum(1 for s in stable if s in labs)} labeled), "
-          f"{len(bins) - 1} bins" + (f"; labeled cows without kinetics: {missing}" if missing else ""))
-        for mab in sorted({1, 2, 3, 4, 6, P.kinetic_match.min_active_bins}):
-            sc = km.compute_scores(cam, kd, P.kinetic_match.activity_pct, mab)
-            sc["sid"], sc["mab"] = sid, mab
-            sc["label"] = sc.temp_id.map(labs)
-            allrec.append(sc)
-    if not allrec:
+        have = set(data.AnimalId)
+        no_collar = sorted({r for r in labs.values()} - have)
+        n_lab = sum(1 for t in res.stable_tids if t in labs)
+        o(f"  {sid}: {len(res.stable_tids)} stable tracks ({n_lab} labeled), "
+          f"{res.n_candidates} collars, {len(res.assignment)} accepted"
+          + (f"; labeled cows with no collar data: {no_collar}" if no_collar else ""))
+        for _, r in res.track_stats.iterrows():
+            tid = r["temp_id"]
+            lab = labs.get(tid)
+            sc = res.scores[res.scores.temp_id == tid].sort_values("correlation", ascending=False)
+            rank = lab_r = None
+            if lab is not None and lab in set(sc.AnimalId):
+                pos = list(sc.AnimalId).index(lab)
+                rank, lab_r = pos + 1, float(sc.correlation.iloc[pos])
+            rows.append(dict(sid=sid, tid=tid, label=lab, has_collar=lab in have if lab else None,
+                             rank=rank, of=len(sc), label_r=lab_r, best=r["best_aid"],
+                             best_r=r["best_r"], margin=r["margin"], p=r["p_value"],
+                             n=r["n_bins"], assigned=res.assignment.get(tid), reason=r["reason"]))
+    if not rows:
         return
-    S = pd.concat(allrec)
-    o("  min_active_bins  corr_thr   assigned   wrong   labeled tracks found")
-    for mab, g in S.groupby("mab"):
-        for thr in (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9):
-            n_ass = n_wrong = n_found = 0
-            n_lab = 0
-            for sid, gs in g.groupby("sid"):
-                a = km.greedy_assign(gs, thr)
-                labs = dict(zip(gs.temp_id, gs.label))
-                judged = {t: r for t, r in a.items() if pd.notna(labs.get(t))}
-                n_ass += len(judged)
-                n_wrong += sum(1 for t, r in judged.items() if r != labs[t])
-                n_found += sum(1 for t, r in judged.items() if r == labs[t])
-                n_lab += gs[gs.label.notna()].temp_id.nunique()
-            cur = "*" if (thr == P.kinetic_match.corr_threshold and
-                          mab == P.kinetic_match.min_active_bins) else " "
-            o(f"  {mab:>8}        {thr:.1f}{cur}     {n_ass:>5}    {n_wrong:>4}    "
-              f"{n_found}/{n_lab}")
-    o("  (only labeled tracks are judged; '*' = current values)")
+    R = pd.DataFrame(rows)
+    L = R[R.label.notna()]
+    if L.empty:
+        o("  no labeled stable tracks — label long tracks (assign_identity.py) to score the matcher")
+        return
+
+    def verdict(r):
+        if pd.isna(r.best):
+            return "not scored"
+        if pd.notna(r.assigned):
+            return "RIGHT" if r.assigned == r.label else "WRONG"
+        return "rejected"
+
+    o("  labeled stable tracks:")
+    o("    session                                   track     label   rank      r(label) | best    r      margin  p      | result")
+    for r in L.itertuples():
+        rk = (f"{int(r.rank)}/{r.of}" if pd.notna(r.rank) else
+              ("no collar" if r.has_collar is False else "—"))
+        f3 = lambda v: "  —  " if v is None or pd.isna(v) else f"{v:.3f}"
+        best = "—" if pd.isna(r.best) else int(r.best)
+        o(f"    {r.sid:<41} t{int(r.tid):<8} {int(r.label):<7} {rk:<9} {f3(r.label_r)}    | "
+          f"{best!s:<7} {f3(r.best_r)}  {f3(r.margin)}  {f3(r.p)} | {verdict(r)}")
+    tops = L[L["rank"].notna()]
+    if len(tops):
+        o(f"  true cow ranked 1st: {int((tops['rank'] == 1).sum())}/{len(tops)}, "
+          f"top 5: {int((tops['rank'] <= 5).sum())}/{len(tops)}, "
+          f"median rank {tops['rank'].median():.0f} of {int(tops['of'].median())}")
+
+    # Threshold sweep on the per-track stats (best candidate only; the run's
+    # one-to-one step is ignored, so counts can be slightly higher).
+    S = L[L.best.notna()]
+    if len(S):
+        o("  sweep (labeled tracks; accept = r ≥ thr, margin ≥ m, p ≤ max_p):")
+        o("    max_p   corr_thr  min_margin   accepted   right   wrong")
+        for mp in sorted({kp.max_p, 0.05}):
+            for thr in (0.25, 0.35, 0.45, 0.55):
+                for mm in (0.0, 0.05, 0.10, 0.15):
+                    acc = S[(S.best_r >= thr) & (S.margin.fillna(9) >= mm) & (S.p <= mp)]
+                    right = int((acc.best == acc.label).sum())
+                    cur = "*" if (mp, thr, mm) == (kp.max_p, kp.corr_threshold, kp.min_margin) else " "
+                    o(f"    {mp:<6}  {thr:<8}  {mm:<10}{cur}  {len(acc):>5}    {right:>5}   "
+                      f"{len(acc) - right:>5}")
+        o("  ('*' = current values; only labeled tracks are judged)")
 
 
 # ── boundary ─────────────────────────────────────────────────────────────────
@@ -1928,6 +1966,9 @@ def main() -> None:
     ap.add_argument("--session", action="append", default=None,
                     help="limit to these session_ids (repeatable; default all)")
     ap.add_argument("--truth", choices=["manual", "kinetic", "all"], default="manual")
+    ap.add_argument("--behavior", action="append", default=None,
+                    help="local behavior CSV (repeatable) for kinetic when "
+                         "kinetic_match.signal is behavior; default: found on Drive per session")
     ap.add_argument("--kinetics", action="append", default=None,
                     help="local kinetics CSV (repeatable); default: found on Drive per session, "
                          "like reconcile (not with --db)")
@@ -1975,9 +2016,11 @@ def main() -> None:
             ap.error("review needs --export FILE or --ingest FILE")
         cmd_review_export(ctx, truth, args.export, args.per_category)
     elif cmd == "kinetic":
-        if not args.kinetics and args.db:
-            ap.error("with --db (offline), kinetic needs --kinetics CSV")
-        cmd_kinetic(ctx, truth, args.kinetics)
+        sig = config.params().kinetic_match.signal
+        if args.db and not (args.behavior if sig == "behavior" else args.kinetics):
+            ap.error(f"with --db (offline), kinetic needs --{'behavior' if sig == 'behavior' else 'kinetics'} "
+                     f"CSV (kinetic_match.signal is {sig})")
+        cmd_kinetic(ctx, truth, args.kinetics, args.behavior)
     else:
         steps = {"summary": [lambda: cmd_summary(ctx)],
                  "selfcheck": [lambda: cmd_selfcheck(ctx)],
@@ -1992,8 +2035,8 @@ def main() -> None:
         if cmd == "all":
             todo = [f for k in ("summary", "selfcheck", "labels", "quality", "trim", "cosine",
                                 "idswitch", "window", "boundary", "posture") for f in steps[k]]
-            if args.kinetics or not args.db:     # Drive mode: look kinetics up per session
-                todo.append(lambda: cmd_kinetic(ctx, truth, args.kinetics))
+            if args.kinetics or args.behavior or not args.db:   # Drive mode: per session
+                todo.append(lambda: cmd_kinetic(ctx, truth, args.kinetics, args.behavior))
         else:
             todo = steps[cmd]
         for f in todo:

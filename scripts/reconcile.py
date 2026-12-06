@@ -9,7 +9,8 @@ Steps (in order):
   Tracklet Stitching     — join a cow's fragments across short tracker dropouts
   Noise Filter           — drop noise-level temp_ids
   Appearance Quality     — per-detection weight for every step that pools embeddings
-  Kinetic Matcher        — bbox centroid speed ↔ ΔKineticsCountR (Pearson r)
+  Kinetic Matcher        — track speed ↔ collar activity (kinetic_match.signal: the
+                           ~90 s behavior features, or ~15 min ΔKineticsCountR)
   Manual Merge           — load operator overrides, manual beats kinetic on conflict
   Gallery preview        — in-memory blend of this session's manual/kinetic ids (for cosine queries)
   Cosine Resolver        — heal temp_id switches, cross-video/cross-camera continuity
@@ -508,45 +509,51 @@ def noise_filter(tracks_df: pd.DataFrame,
 # ─────────────────────────────────────────────────────────────────────────────
 
 def kinetic_matcher(tracks_df: pd.DataFrame,
-                    kinetics_df: pd.DataFrame) -> tuple[dict, dict]:
+                    kinetics_df: pd.DataFrame | None,
+                    behavior_df: pd.DataFrame | None) -> tuple[dict, dict]:
     """
     Returns (assignment, kinetic_corr):
         assignment   : {temp_id (int) -> AnimalId (int)}
         kinetic_corr : {temp_id (int) -> Pearson r}, the correlation that
                        produced each assignment (used by Boundary Rendezvous,
                        cross_camera.py, for its tier-1 / confidence-gap logic).
+    Which collar data is used is params kinetic_match.signal; both frames are
+    passed and kinetic_match.match() picks.
     """
     section("Kinetic Matcher")
     km = config.params().kinetic_match
-    bin_minutes = config.params().timeline.bin_minutes
 
-    res = kinetic_match.match(tracks_df, kinetics_df)
+    res = kinetic_match.match(tracks_df, kinetics_df, behavior_df)
 
+    log(f"Signal: {res.signal}   candidates: {res.n_candidates} collar(s)   "
+        f"accept: r ≥ {km.corr_threshold}, margin ≥ {km.min_margin}, p ≤ {km.max_p}")
     log(f"Stable temp_ids (≥{km.min_temp_id_frames*100:.0f}% frames): {sorted(res.stable_tids)}")
-    if res.bins is not None:
-        log(f"Time bins: {len(res.bins)-1} × {bin_minutes}-min "
-            f"from {res.bins[0]} to {res.bins[-1]}")
     for w in res.warnings:
         log(f"WARNING: {w}.")
 
-    matrix = res.matrix()
-    if not matrix.empty:
-        print("\nCorrelation matrix (temp_id × AnimalId):")
-        print(matrix.to_string())
-        print()
+    # One line per stable track (the full temp_id × AnimalId matrix has a
+    # column per collar — 928 on farm 350 — so it is not printed).
+    ts = res.track_stats
+    if not ts.empty:
+        def f3(v):
+            return "  —  " if pd.isna(v) else f"{v:.3f}"
+        for _, r in ts.sort_values("temp_id").iterrows():
+            if pd.isna(r["best_aid"]):
+                log(f"  t{int(r['temp_id']):<7} {r['reason']}")
+                continue
+            second = ("" if pd.isna(r["second_aid"])
+                      else f", 2nd {int(r['second_aid'])} r={f3(r['second_r'])}")
+            log(f"  t{int(r['temp_id']):<7} best {int(r['best_aid'])} r={f3(r['best_r'])} "
+                f"(n={int(r['n_bins'])}, offset {r['offset_s']:+.0f}s{second}, "
+                f"margin {f3(r['margin'])}, p {f3(r['p_value'])}) → "
+                + ("ACCEPTED" if r["accepted"] else f"rejected: {r['reason']}"))
 
-    if res.assignment:
-        for tid, aid in sorted(res.assignment.items()):
-            row = res.scores[(res.scores["temp_id"] == tid)
-                             & (res.scores["AnimalId"] == aid)].iloc[0]
-            log(f"  temp_id {tid:>3}  →  AnimalId {aid}  "
-                f"(r={row['correlation']:.3f}, n_bins={int(row['n_bins'])})")
-    elif res.stable_tids:
-        log("  No confident kinetic matches. "
-            "Try lowering kinetic_match.corr_threshold in params.yaml or using a longer video.")
-
+    for tid, aid in sorted(res.assignment.items()):
+        log(f"  temp_id {tid:>3}  →  AnimalId {aid}  (r={res.corr[tid]:.3f})")
+    if not res.assignment and res.stable_tids:
+        log("  No collar matches accepted.")
     if res.unmatched:
-        log(f"  Unmatched temp_ids after kinetics: {res.unmatched}")
+        log(f"  Unmatched temp_ids after collar matching: {res.unmatched}")
 
     return res.assignment, res.corr
 
@@ -2075,12 +2082,13 @@ def run(session: str, dry_run: bool = False, bypass_upload_check: bool = False) 
     if pd.isnull(session_end):
         session_end = tracks_df["frame_datetime"].max()
 
+    signal = P.kinetic_match.signal
     log("Auto-discovering kinetics CSVs from Drive...")
     kinetics_df = dm.load_collar_data(session_start.to_pydatetime(),
                                       session_end.to_pydatetime(), kind="kinetic")
     if kinetics_df is None or kinetics_df.empty:
-        log("WARNING: no kinetics data found for this session window — "
-            "kinetic matching will be skipped.")
+        log("WARNING: no kinetics data found for this session window — d_kin_* will be NaN"
+            + (" and kinetic matching will be skipped" if signal == "kinetic" else ""))
         kinetics_df = pd.DataFrame(columns=["AnimalId","datetime",
                                              "KineticsCountX","KineticsCountY",
                                              "KineticsCountZ","KineticsCountR"])
@@ -2093,13 +2101,15 @@ def run(session: str, dry_run: bool = False, bypass_upload_check: bool = False) 
     behavior_df = dm.load_collar_data(session_start.to_pydatetime(),
                                       session_end.to_pydatetime(), kind="behavior")
     if behavior_df is None or behavior_df.empty:
-        log("No behavior data found for this session window — d_f12/f23/v will be NaN")
+        log("WARNING: no behavior data found for this session window — d_f12/f23/v will be NaN"
+            + (" and collar matching will be skipped (kinetic_match.signal: behavior)"
+               if signal == "behavior" else ""))
         behavior_df = None
     else:
         log(f"  {len(behavior_df)} rows")
 
     # ── Kinetic Matcher ───────────────────────────────────────────────────────
-    kinetic_assignment, kinetic_corr = kinetic_matcher(tracks_df, kinetics_df)
+    kinetic_assignment, kinetic_corr = kinetic_matcher(tracks_df, kinetics_df, behavior_df)
 
     # provenance: {temp_id -> source of its current id}. Every step that sets
     # or changes an id records itself here, so the Duplicate Resolver can rank
@@ -2371,7 +2381,7 @@ if __name__ == "__main__":
 #   - DB, kinetics, behavior, gallery, and parquet are all resolved through
 #     drive_manager.py — there is no local-path override for any of them
 #   - Gallery files accumulate across sessions — more sessions = better cosine matching
-#   - Kinetic matching requires kinetic_match.min_active_bins active bins
-#     (default 3 × 15 min → 45+ minutes of video)
+#   - Collar matching (kinetic_match.signal: behavior) needs a track covering
+#     kinetic_match.min_samples collar windows (20 × ~90 s → 30+ minutes)
 #   - Cosine resolver is a no-op on first run (empty gallery) — by design
 #   - Vision features (spine_angle etc.) will be NULL until pose extractor is added
