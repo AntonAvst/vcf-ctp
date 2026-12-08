@@ -23,6 +23,11 @@ models:
   # relative to scripts/ → ~/thesis_workspace/vcf-ctp/models/...
   detector: ../models/cow_seg/run14/weights/best.pt   # plain detect or YOLO-seg (auto-detected)
   pose: ../models/cow_pose/best.pt                    # null → run without pose
+  # Frozen 576→128 projection of the appearance embedder. Created ONCE with
+  # `python3 embedder_proj.py create <path>` and never replaced: every
+  # embedding ever written must come from the same projection to be comparable.
+  # A different projection = a new file name (…_v2) and a full re-track.
+  embedder_proj: ../models/embedder/embedder_proj_v1.npz
 
 # ── Stage 1: detection / tracking (track_and_dump.py) ────────────────────────
 detection:

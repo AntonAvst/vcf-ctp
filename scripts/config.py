@@ -66,6 +66,7 @@ class ConfigError(ValueError):
 class Models:
     detector: str
     pose: Optional[str]            # null → run without pose
+    embedder_proj: str             # frozen 576→128 projection (.npz, embedder_proj.py)
 
 
 @dataclass(frozen=True)
@@ -387,6 +388,8 @@ class TrackAndDumpCli:
     crop_every: int
     min_crop_wh: list
     save_masks: bool
+    db_mode: str                # 'session': tracks.db per video, no reconcile (batch Phase 1)
+                                # 'shared':  canonical Drive DB + reconcile (old behaviour)
 
 
 @dataclass(frozen=True)
@@ -723,6 +726,8 @@ def _validate_cli(c: Cli) -> None:
         raise ConfigError("track_and_dump.min_crop_wh must be [W, H] integers")
     if t.crop_every < 1:
         raise ConfigError("track_and_dump.crop_every must be >= 1")
+    if t.db_mode not in ("session", "shared"):
+        raise ConfigError(f"track_and_dump.db_mode must be 'session' or 'shared', got {t.db_mode!r}")
     cf = c.storage.collar_folder
     if not cf.strip("/") or cf.startswith("/") or ":" in cf or ".." in Path(cf).parts:
         raise ConfigError(f"storage.collar_folder: a folder inside drive_folder, like "

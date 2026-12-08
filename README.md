@@ -131,6 +131,12 @@ All blocked scripts accept `--bypass_upload_check` to skip the flag check and pr
 
 ### `track_and_dump.py`
 - Runs YOLO detection + ByteTrack/BoT-SORT tracking + YOLOv8-Pose (26 kp) + Embedder128 (MobileNetV3 → 128D L2-norm)
+- **Frozen embedder projection** — the 576→128 layer after the ImageNet backbone is untrained; it used to be drawn at random by `nn.Linear` on every run, so embeddings from different runs were in different coordinate systems and not comparable. Now it is created once (`embedder_proj.py create`, fixed seed, same distribution as `nn.Linear`'s own init) and loaded from `params.yaml → models.embedder_proj` (`models/embedder/embedder_proj_v1.npz`, sha `df3345346241f84a`) on every run; `track_and_dump.py` refuses to start without it. Each session records the projection's hash (`video_sessions.embedder_proj_sha`, `run_info.json`): embeddings are only comparable between sessions with the same hash. Sessions tracked before this (NULL hash) must be re-tracked. See Key Design Decision 31.
+- **`db_mode` (cli.yaml `track_and_dump.db_mode`)**:
+  - `session` (default, batch Phase 1) — each video writes its own `outputs/<sid>/tracks.db` (its `raw_tracks` + its `video_sessions` row), uploaded next to its parquets. The canonical `calving_project.db` is never pulled or pushed, and reconcile is **not** run — identity is a separate, later step over all sessions (see Key Design Decision 32). `display_tracks.py`, `assign_identity.py`, `pipeline_check.py` and `reconcile.py` still read the canonical DB, so they don't see these sessions yet (Phase 2).
+  - `shared` — the old behaviour: pull the canonical DB, write into it, push it, run reconcile.
+- **Per-session outputs** (`outputs/<sid>/`, local then Drive): `tracks.db` (session mode), `embeds_part*.parquet`, `kps_part*.parquet`, `params_track.yaml`, `run_info.json` (model paths + sha256 of detector / pose / projection, params hash, git commit, versions, fps, frame size, row counts, night fraction), and `track_log.txt` (added by `batch_runner.py`)
+- **Exit code** (for `batch_runner.py`): `0` every video ok and uploaded · `1` a video failed · `2` tracked but an upload was buffered for retry · `130` Ctrl+C. `--result_json PATH` writes each video's result (status, session_id, frames, every uploaded file with its size).
 - Refuses to start if the pose model's keypoint count (`kpt_shape`) differs from `schema.N_KP`, and stops on any frame where it does — mismatched keypoints are never padded or truncated (an earlier `np.resize` silently filled a 19-kp model's output to 26 by repeating keypoints 0–6). Until the 26-kp model is ready, use `models.pose: null`.
 - **Detector accepts either a plain detection model or a YOLO-seg (instance segmentation) model** — same `models.detector` setting in params.yaml, auto-detected via `det_model.task` at load time (logged at startup: `det. task : detect|segment`)
   - **Segmentation model loaded** → `r.masks.xy` polygons are extracted per detection (same index order as `r.boxes`) and used to build **background-removed crops for the embedder only** (`masked_crops_from_polys()`), fixing background contamination in ReID embeddings. Pose-model input and saved crop JPEGs (`save_crops`) deliberately keep using raw bbox crops — unaffected, so the existing pose model's input distribution doesn't shift.
@@ -139,25 +145,27 @@ All blocked scripts accept `--bypass_upload_check` to skip the flag check and pr
 - **Batch mode:** `--source` accepts either a single video file or a directory — processes all video files in the directory sequentially
 - Supported video extensions: `.mp4`, `.ts`, `.avi`, `.mov`, `.mkv`
 - Models loaded **once** at startup and reused across all videos in a batch
-- DB pulled from Drive **once** at startup and reused across all videos
-- Outputs to Drive via `drive_manager` per session: `calving_project.db` (SQLite), `embeds.parquet`, `kps.parquet`, optional `crops/`
+- `db_mode: shared` only: DB pulled from Drive **once** at startup and reused across all videos
+- Outputs to Drive via `drive_manager` per session (see "Per-session outputs" above), optional `crops/`
 - Arrays (embed[128], kps[26×3], kps_kconf[26]) stored in Parquet — **never in SQLite**
 - **Camera mode (day colour / night IR) detected per frame from the pixels** — the cameras switch themselves to grayscale when light drops, possibly mid-video, so day/night is read from the video, not the clock. Each frame's metric is the fraction of (strided) pixels with `max(|R−G|,|G−B|,|R−B|) > chroma_tol`: ~0 in IR mode, clearly above 0 in colour mode even when the scene is washed out (mean HSV saturation was rejected — it's unstable on the dark pixels that dominate night frames). A frame is night if the fraction is ≤ `color_pixel_frac`. A new mode is only recorded after it holds for `debounce_seconds` (filter-swap / auto-exposure flicker is ignored; the first frame sets the starting mode). Stored per row in `raw_tracks.is_night`; `video_sessions.is_night` (majority) and `night_frame_fraction` are summaries. Cost ≈ 0.3 ms per 1080p frame. End-of-video log: % night, each switch with frame + wall time, and the metric's p1/p5/median/p95/p99 for threshold tuning.
 - **QA-only mask persistence (`save_masks` in cli.yaml):** when enabled with a segmentation model, mask polygons are additionally written to `outputs/<session_id>/qa_masks/masks_part*.parquet` (own schema, own filename prefix) — purely for visualization in `display_tracks.py` (`draw_masks`). Structurally isolated from the canonical outputs: separate subdirectory, separate file prefix, **never uploaded to Drive** (the end-of-video upload loop globs `embeds_part*`/`kps_part*` directly in `outdir`, non-recursive — `qa_masks/` is invisible to it by directory and by filename pattern), never touches `raw_tracks` or any other pipeline stage. No-op with a log line if the loaded model has no segmentation head.
 - Parses wall-clock start time from filename token `_S<YYYYMMDDHHmmss>`
 - Collar CSVs auto-discovered from Drive by matching session time window
-- **Calls `reconcile.py` automatically** after each video finishes
+- `db_mode: shared` only: **calls `reconcile.py` automatically** after each video finishes
 - Appends one row per processed video to `processing_log.csv` on Drive (flushed once at end of batch)
-- Ctrl+C finishes the current video cleanly, logs it as `interrupted`, then stops before the next video
+- Ctrl+C stops the current video at once, uploads nothing for it (a partial video is never kept — it is redone from the start next time), logs it as `interrupted`, and exits
 
 **`processing_log.csv` columns:** `timestamp, session_id, filename, status, frames, duration_s, fps_processed, error, params_hash`  
 **Status values:** `ok` · `interrupted` (Ctrl+C mid-video) · `skipped` (Ctrl+C before start) · `error`
 
-- CLI: `--source` (file or directory), `--bypass_upload_check`, `--params`. Everything else is config:
+- CLI: `--source` (file or directory), `--bypass_upload_check`, `--params`, `--result_json`. Everything else is config:
 
 | Setting | File → key | Default |
 |---|---|---|
 | Detector / pose model | params `models.detector` / `models.pose` (`null` = no pose) | `../models/cow_seg/run14/weights/best.pt` / `../models/cow_pose/best.pt` |
+| Frozen embedder projection | params `models.embedder_proj` | `../models/embedder/embedder_proj_v1.npz` |
+| Own DB per video vs canonical DB + reconcile | cli `track_and_dump.db_mode` | `session` |
 | Detector size / conf / NMS IoU | params `detection.imgsz` / `conf` / `iou` | 960 / 0.25 / 0.45 |
 | Tracker config | params `detection.tracker` | `bytetrack.yaml` (in `config/`) |
 | Pose size / conf / per-kp vis split | params `pose.imgsz` / `conf` / `kp_conf_thresh` | 384 / 0.25 / 0.30 |
@@ -167,6 +175,19 @@ All blocked scripts accept `--bypass_upload_check` to skip the flag check and pr
 | QA mask polygons | cli `track_and_dump.save_masks` | off |
 
 Reconcile thresholds are no longer passed by `track_and_dump.py` — reconcile reads the same loaded params (previously six reconcile values were hardcoded at this call site and ignored reconcile's own flags).
+
+---
+
+### `batch_runner.py` — unattended Phase 1 over the Drive zips
+- Runs every video in the `.zip` files under Drive `raw_data/` (recursive) through `track_and_dump.py`, one video at a time, resumably. Needs `db_mode: session`.
+- Per zip (oldest name first): download → for each video: check disk → extract **only that video** → run `track_and_dump.py` in its own process (a crash, leak or OOM can't affect the next video) → check every output file is on Drive with the right size, re-uploading from the local copy if not → upload the video's log as `track_log.txt` → delete the extracted video and the local outputs. The zip is deleted once all its videos are handled. Disk at any moment: one zip + one video + one video's outputs.
+- **Resumable:** `<staging>/state.json` (default `~/thesis_workspace/batch/`) records every source and video. After a crash, reboot or Ctrl+C the same command continues: done videos are skipped; an interrupted one starts over. Videos are keyed by file name, so the same video in two sources is processed once.
+- **Failures:** a video that fails is retried once (`--max-attempts 2`), then left as `failed` and the batch moves on; `status` lists failures with their logs; `retry NAME|all` makes them eligible again. A video whose outputs can't be verified on Drive (outage) stays `upload_pending` with its local outputs kept, and is re-checked later in the run and on the next run. Its re-uploads use rclone directly (not drive_manager's buffer, which would copy every failed file again into `.buffer/pending/`).
+- **Disk guard:** before downloading a zip or extracting a video, waits (re-checking every 10 min) until the step's size + `--min-free-gb` (25) is free — inside WSL and on `--host-path` (`/mnt/d`: WSL's virtual disk can only grow into what the Windows drive has free; `df` inside WSL shows the virtual size, not that).
+- **Stopping:** `touch ~/thesis_workspace/batch/STOP` → finishes the current video, then stops (delete the file before restarting). Ctrl+C → stops now; the current video is redone next time.
+- **Local sources** (read only, never deleted): `--local-zip ZIP`, `--local-videos DIR` (e.g. to re-track the June 17 videos). `--no-drive-zips` ignores Drive; `--only 20260723.zip` limits a run to named sources.
+- Commands: `plan` (sources + sizes, nothing downloaded) · `run` · `status` (per-zip progress, hours done, ETA from the speed so far, failures, disk) · `retry`.
+- Run it in `tmux`; logs: `<staging>/batch_runner.log` + `<staging>/logs/<video>.log`.
 
 ---
 
@@ -713,6 +734,8 @@ One read-only tool for three jobs; every report is short plain text (paste it in
 28. **Identity record per session, replaced on every run** — `known_temp_ids` was an append-only JSON list per cow, so a re-run that changed a temp_id's id left the old one behind, and readers got whichever entry they scanned first. `session_assignments` is a table keyed by (session, raw temp_id, writer) that each run rewrites wholesale, including its links into other sessions. `match_method` is deliberately the opposite — a monotonic summary ("best evidence ever seen"); the current truth for any session is in the table.
 29. **Cosine ids are gated before they teach the gallery, not before they are assigned** — an appearance match that is barely above the threshold, or nearly as close to another cow, would otherwise feed the gallery that produced it and pull it toward the wrong cow. The gate sits at the Gallery commit, so it covers flat, pose-slot and temp-gallery-inherited matches alike, and it scores against each cow's vector without this session's earlier runs (a re-run can't vouch for itself). Kept as a gate rather than `source_weights.cosine: 0` so clear cosine matches still enrich galleries across sessions; setting the weight to 0 remains a config-only switch.
 30. **Limb-extension as a posture fallback, not a competitor to aspect ratio** — bbox AR stays the primary posture signal; a new per-leg geometric check (shoulder/hip→hoof pixel distance ÷ a body-scale reference, using the 26-kp scheme's named joints) only activates for frames AR already calls `UNCERTAIN`, and only when at least one leg's keypoints clear a confidence floor — frames with all four legs too occluded to measure stay `UNCERTAIN` rather than guessing. The reference is withers↔sacrum spine length when confidently visible, falling back to the bbox diagonal when it isn't — spine keypoints are exactly the ones most likely low-confidence while the cow is actually lying, so the fallback covers the cases the signal is most needed for. Spine- and bbox-normalized ratios are on different scales and use separate threshold pairs (`*_spine` / `*_bbox`), never compared against one shared number. Confidence for limb-resolved frames is deliberately scaled down (`limb_resolved_conf_scale`) relative to a clean AR call either way. All four thresholds are unvalidated placeholders pending labeled data (see Calibration); the bbox pair is a rougher guess than the spine pair, having no direct anatomical precedent to reason from.
+31. **Frozen embedder projection** — Embedder128's 576→128 linear layer is untrained, and was re-drawn at random by `nn.Linear` every time `track_and_dump.py` started, so embeddings from different runs lived in different coordinate systems and cosine between them was meaningless (within one run they were consistent, which is why it went unnoticed). It is now generated once under a fixed seed (`embedder_proj.py`), stored as a small `.npz` in git, loaded on every run, and its content hash is stored per session. Option chosen over storing the raw 576-d backbone features (which would allow training a real re-ID head later without re-tracking, at ~150 GB more Drive): simplest change, storage unchanged; improving the embedder later means re-tracking.
+32. **One DB per video during tracking** — at 860 camera-hours the canonical DB would reach ~20 GB and be pulled and pushed whole for every video, and two processes could never share it. In `db_mode: session` each video writes `outputs/<sid>/tracks.db`; the canonical DB is untouched during Phase 1. Identity (Phase 2) is redesigned as a global step over all sessions' tracklets rather than a per-video, order-dependent reconcile, so `raw_tracks` need never be merged into one file.
 
 ---
 
@@ -778,9 +801,11 @@ One read-only tool for three jobs; every report is short plain text (paste it in
         pose_conditioned.py
   data/                                     # LOCAL write buffer (drive_manager managed)
     calving_project.db                      # pulled from Drive before each batch
-    outputs/<session_id>/
-      embeds.parquet
-      kps.parquet
+    outputs/<session_id>/                   # deleted by batch_runner.py once verified on Drive
+      tracks.db                             # db_mode session: this video's raw_tracks + video_sessions row
+      embeds_part*.parquet
+      kps_part*.parquet
+      run_info.json                         # models + hashes, params hash, versions, counts
       crops/                                # optional — local only if crops_local
       qa_masks/                             # optional — only if save_masks; QA/visualization
         masks_part*.parquet                 #   only, NEVER uploaded to Drive, read by display_tracks.py draw_masks
@@ -801,8 +826,11 @@ One read-only tool for three jobs; every report is short plain text (paste it in
 thesis_google_drive:vcf_ctp_data/           # Google Drive (source of truth)
   calving_project.db
   outputs/<session_id>/
-    embeds.parquet
-    kps.parquet
+    tracks.db                               # db_mode session: this video's raw_tracks + video_sessions row
+    embeds_part*.parquet
+    kps_part*.parquet
+    run_info.json                           # models + hashes (incl. embedder projection), versions, counts
+    track_log.txt                           # the tracking log (batch_runner.py)
     params_track.yaml                       # params used by track_and_dump.py
     params_reconcile.yaml                   # params used by the latest reconcile run
     crops/                                  # uploaded unless crops_local
@@ -849,6 +877,8 @@ raw_data/videos/                            # LOCAL ONLY — never synced
 ---
 
 ## ToDo
+- [ ] **Batch Phase 1** — track all 17 Drive zips (~382 GB, ~860 camera-hours) with `batch_runner.py`, plus re-track the 5 sessions tracked before the projection was frozen (June 17 ×3 via `--local-videos`, July 21 ×2 come with their zip).
+- [ ] **Phase 2 — global identity** (design agreed, not built): per-session `tracklets.parquet` (stitching, noise filter, appearance quality, collar candidates, posture/facing, boundary dwells) → one global solve over all tracklets (collar + manual anchors, time-local appearance references, cross-camera crossings, can't-be-the-same-cow constraints) → per-session timeline. Replaces reconcile's cosine resolver / temp galleries / synthetic ids / duplicate resolver; `display_tracks.py`, `assign_identity.py`, `pipeline_check.py` to read per-session `tracks.db`. Needs collar data for 15 Jun–30 Jul.
 - [ ] Scale the frame-count thresholds for `sampling.save_every: 3` (`noise_filter.min_detections`, `gallery.min_embeds`, `cosine_resolver.min_embeds`, `vision.min_slot_frames`, `robust_mean.min_frames_for_trim`, `id_switch.min_frames`, `timeline.embed_mean_min_frames`) — still their save_every-1 values, so each now requires 3× the time; `pipeline_check selfcheck` prints them in seconds. Or convert them to seconds in params so they follow save_every.
 
 - [x] resolve session id logic (video name, time, etc...) — see Key Design Decision 23 / `make_session_id`

@@ -2,15 +2,27 @@
 """
 track_and_dump.py — detector + tracker (+ pose + appearance embedding)
 
-Outputs:
+Outputs per video, in outputs/<session_id>/ (local, then uploaded to Drive):
+    tracks.db                raw_tracks + this video's video_sessions row
+                             (cli.yaml db_mode: session — the default; with
+                             db_mode: shared the rows go into the canonical
+                             calving_project.db instead, as before)
+    embeds_part*.parquet     embed[EMBED_DIM] per sampled detection
+    kps_part*.parquet        kps[N_KP*3] + kps_kconf[N_KP]
+    params_track.yaml        the exact params.yaml used
+    run_info.json            models + their hashes (incl. the frozen embedder
+                             projection), video facts, row counts, versions
 
 No CSV or JSONL output. Arrays never stored in SQLite.
 embed_parquet_row / kps_parquet_row columns are integer pointers into the parquets.
 
+Exit code (for batch_runner.py): 0 every video ok and uploaded · 1 a video
+failed · 2 tracked, but some upload was buffered for retry · 130 Ctrl+C.
+
 WSL-friendly, no GUI required.
 """
 
-import argparse, json, re, signal, sqlite3
+import argparse, hashlib, json, platform, re, signal, sqlite3
 from pathlib import Path
 from datetime import datetime, timedelta
 from time import time
@@ -28,6 +40,7 @@ import torch.nn as nn
 import torchvision.models as tv
 
 import config
+import embedder_proj
 
 # Drive I/O layer
 from drive_manager import DriveManager, DriveUnavailableError
@@ -177,14 +190,25 @@ def log(msg: str) -> None:
 
 # ── Embedding backbone ────────────────────────────────────────────────────────
 class Embedder128(nn.Module):
-    def __init__(self, pretrained=True, out_dim=EMBED_DIM):
+    """ImageNet MobileNetV3-small features (576) → FROZEN linear projection
+    (embedder_proj.py, params.yaml models.embedder_proj) → L2-normalised
+    EMBED_DIM vector. The projection is loaded from its file on every run —
+    never drawn at random here — so embeddings from different runs are
+    comparable. proj_sha identifies it (stored per session)."""
+    def __init__(self, proj_path, pretrained=True, out_dim=EMBED_DIM):
         super().__init__()
         m = tv.mobilenet_v3_small(
             weights=tv.MobileNet_V3_Small_Weights.IMAGENET1K_V1 if pretrained else None
         )
         self.backbone = m.features
         self.pool     = nn.AdaptiveAvgPool2d((1, 1))
-        self.proj     = nn.Linear(576, out_dim)
+        W, b, self.proj_sha = embedder_proj.load(proj_path, out_dim)
+        self.proj     = nn.Linear(embedder_proj.BACKBONE_DIM, out_dim)
+        with torch.no_grad():
+            self.proj.weight.copy_(torch.from_numpy(W))
+            self.proj.bias.copy_(torch.from_numpy(b))
+        for prm in self.proj.parameters():
+            prm.requires_grad_(False)
 
     def forward(self, x):
         f = self.backbone(x)
@@ -207,8 +231,20 @@ def parse_args():
     ap.add_argument("--bypass_upload_check", action="store_true",
                     help="Skip dirty-flag check when reading from Drive "
                          "(proceeds with potentially stale data — use with caution)")
+    ap.add_argument("--result_json", default=None, metavar="PATH",
+                    help="Write each video's result (status, session_id, frames, uploaded "
+                         "files with sizes, ...) to this JSON file — used by batch_runner.py")
     config.add_params_arg(ap)
     return ap.parse_args()
+
+
+def file_sha256(path, chunk: int = 1 << 20) -> str:
+    """Short sha256 of a file's bytes (model weights — ~20 MB, well under a second)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(chunk), b""):
+            h.update(block)
+    return h.hexdigest()[:16]
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -327,7 +363,12 @@ CREATE TABLE IF NOT EXISTS video_sessions (
     is_night        INTEGER DEFAULT 0,  -- majority camera mode (summary only)
     night_frame_fraction REAL,          -- fraction of frames in grayscale/IR mode
     frame_w         INTEGER,            -- video frame size in px (reconcile's
-    frame_h         INTEGER             -- appearance-quality edge check)
+    frame_h         INTEGER,            -- appearance-quality edge check)
+    embedder_proj_sha TEXT,             -- content hash of the frozen embedder projection:
+                                        -- embeddings are comparable only between sessions
+                                        -- with the same value (NULL = tracked before it
+                                        -- was frozen → not comparable with anything)
+    params_sha      TEXT                -- sha256 (short) of the params.yaml used
 );
 
 CREATE TABLE IF NOT EXISTS raw_tracks (
@@ -359,7 +400,9 @@ def init_db(db_path: Path) -> sqlite3.Connection:
     for sql in ("ALTER TABLE raw_tracks ADD COLUMN is_night INTEGER",
                 "ALTER TABLE video_sessions ADD COLUMN night_frame_fraction REAL",
                 "ALTER TABLE video_sessions ADD COLUMN frame_w INTEGER",
-                "ALTER TABLE video_sessions ADD COLUMN frame_h INTEGER"):
+                "ALTER TABLE video_sessions ADD COLUMN frame_h INTEGER",
+                "ALTER TABLE video_sessions ADD COLUMN embedder_proj_sha TEXT",
+                "ALTER TABLE video_sessions ADD COLUMN params_sha TEXT"):
         try:
             conn.execute(sql)
         except sqlite3.OperationalError:
@@ -474,7 +517,7 @@ class EmbedWriter:
                 "frame_index": pa.array([r["frame_index"] for r in chunk], pa.int32()),
                 "temp_id":     pa.array([r["temp_id"]     for r in chunk], pa.int32()),
                 "embed": pa.FixedSizeListArray.from_arrays(
-                    pa.array(emb_arr.ravel().tolist(), pa.float32()), 128),
+                    pa.array(emb_arr.ravel(), pa.float32()), EMBED_DIM),
             }, schema=EMBED_SCHEMA)
             self._writer.write_table(tbl)
             self._part_rows += len(chunk)
@@ -510,8 +553,7 @@ class KpsWriter:
         self._part_rows = 0
 
     def _roll(self) -> None:
-        # self._writer.close()
-        # pa.default_cpu_memory_pool().release_unused()
+        self._writer.close()   # writes the part's footer — must happen before the next part
         self._part += 1
         self._open_part()
 
@@ -531,9 +573,9 @@ class KpsWriter:
                 "frame_index": pa.array([r["frame_index"] for r in chunk], pa.int32()),
                 "temp_id":     pa.array([r["temp_id"]     for r in chunk], pa.int32()),
                 "kps": pa.FixedSizeListArray.from_arrays(
-                    pa.array(kps_arr.ravel().tolist(), pa.float32()), N_KP * 3),
+                    pa.array(kps_arr.ravel(), pa.float32()), N_KP * 3),
                 "kps_kconf": pa.FixedSizeListArray.from_arrays(
-                    pa.array(kconf_arr.ravel().tolist(), pa.float32()), N_KP),
+                    pa.array(kconf_arr.ravel(), pa.float32()), N_KP),
             }, schema=KPS_SCHEMA)
             self._writer.write_table(tbl)
             self._part_rows += len(chunk)
@@ -683,22 +725,30 @@ def _flush_batch_log(dm) -> None:
         log(f"Batch log sync failed (non-fatal): {e}")
 
 
-def process_video(video_path: "Path", args, dm, db_path: "Path",
+def process_video(video_path: "Path", args, dm, db_path: "Path | None",
                   det_model, embedder, pose_model, device: str,
-                  stop_flag: "list") -> dict:
+                  stop_flag: "list", run_meta: dict) -> dict:
     """
     Process a single video file end-to-end:
-      detect → track → embed → pose → flush → upload → reconcile
+      detect → track → embed → pose → flush → upload [→ reconcile, db_mode shared]
+
+    db_path: the canonical DB (db_mode shared), or None (db_mode session —
+    the video's own outputs/<sid>/tracks.db is created here).
+    run_meta: model paths/hashes, params hash, versions — written to run_info.json.
 
     stop_flag is a mutable 1-element list [False] shared with the SIGINT handler;
     set stop_flag[0] = True to request a graceful stop mid-video.
 
-    Returns a result dict: {status, session_id, frames, duration_s, error}
+    Returns a result dict: {status, session_id, frames, duration_s, error,
+    upload_ok, uploads [{name, size}], ...}. status: ok | interrupted | error.
     """
     result = {"status": "error", "session_id": "", "frames": 0,
-              "duration_s": 0.0, "error": ""}
+              "duration_s": 0.0, "error": "", "video": video_path.name,
+              "upload_ok": False, "uploads": [], "db_mode": None}
     P = config.params()                      # algorithm settings
     C = config.cli().track_and_dump          # QA output settings
+    db_mode = C.db_mode
+    result["db_mode"] = db_mode
 
     # ── derive session metadata from filename ─────────────────────────────────
     camera_id, start_dt, end_dt = parse_filename(str(video_path))
@@ -725,6 +775,10 @@ def process_video(video_path: "Path", args, dm, db_path: "Path",
             (shutil.rmtree if item.is_dir() else item.unlink)(item if item.is_dir() else item)
         log(f"Cleared output directory: {outdir}")
 
+    if db_mode == "session":
+        db_path = outdir / "tracks.db"       # this video's own DB (just cleared above)
+    result["outdir"] = str(outdir)
+
     crops_dir = ensure_dir(outdir / "crops") if C.save_crops else None
     # Parquet writers use the session outdir; part files are named automatically.
     # embed_pq_path / kps_pq_path are gone — use embed_writer._parts / kps_writer._parts.
@@ -746,7 +800,8 @@ def process_video(video_path: "Path", args, dm, db_path: "Path",
     log("  tracker      : reset (fresh state for this video)")
 
     dm.mark_dirty("parquet", session_id=session_id)
-    dm.mark_dirty("db",      session_id=session_id)
+    if db_mode == "shared":
+        dm.mark_dirty("db", session_id=session_id)
 
     log("=" * 60)
     log(f"Processing: {video_path.name}")
@@ -755,6 +810,8 @@ def process_video(video_path: "Path", args, dm, db_path: "Path",
     log(f"  start_dt     : {start_dt.isoformat() if start_dt else 'unknown'}")
     log(f"  end_dt       : {end_dt.isoformat()   if end_dt   else 'unknown'}")
     log(f"  outdir       : {outdir}")
+    log(f"  db_mode      : {db_mode}" + ("  (own tracks.db, no reconcile)" if db_mode == "session"
+                                         else "  (canonical DB + reconcile)"))
     _save_every  = P.sampling.save_every
     _flush_every = P.sampling.flush_every
     log(f"  save_every   : {_save_every}  flush_every={_flush_every}  "
@@ -788,6 +845,9 @@ def process_video(video_path: "Path", args, dm, db_path: "Path",
                      camera_id,
                      start_dt.isoformat() if start_dt else "",
                      end_dt.isoformat()   if end_dt   else "")
+    conn.execute("UPDATE video_sessions SET embedder_proj_sha=?, params_sha=? WHERE session_id=?",
+                 (run_meta["embedder_proj_sha"], run_meta["params_sha"], session_id))
+    conn.commit()
 
     db_batch:   list = []
     embed_rows: list = []
@@ -1109,6 +1169,14 @@ def process_video(video_path: "Path", args, dm, db_path: "Path",
                      ((_epoch + timedelta(seconds=frame_idx/max(1e-6,fps))).isoformat(),
                       session_id))
     conn.commit()
+    n_track_rows = conn.execute("SELECT COUNT(*) FROM raw_tracks WHERE session_id=?",
+                                (session_id,)).fetchone()[0]
+    n_temp_ids = conn.execute("SELECT COUNT(DISTINCT temp_id) FROM raw_tracks WHERE session_id=?",
+                              (session_id,)).fetchone()[0]
+    if db_mode == "session":
+        # one self-contained file to upload: fold the WAL in and leave WAL mode
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode=DELETE")
     conn.close()
     cap.release()
 
@@ -1138,21 +1206,61 @@ def process_video(video_path: "Path", args, dm, db_path: "Path",
     t_total = time() - t_start
     log(f"Done. {frame_idx} frames in {t_total:.1f}s "
         f"({frame_idx/max(t_total,1e-6):.1f} fps processed)")
+    log(f"  raw_tracks rows: {n_track_rows}   temp_ids: {n_temp_ids}   "
+        f"embeds: {embed_writer.total}   kps: {kps_writer.total}")
     if crops_dir:
         log(f"crops → {crops_dir}")
+    interrupted = bool(stop_flag[0])
+    result.update(frames=frame_idx, duration_s=t_total)
+
+    # ── run_info.json: what produced this session ─────────────────────────────
+    run_info = dict(run_meta)
+    run_info.update({
+        "session_id": session_id, "video": video_path.name,
+        "video_size": video_path.stat().st_size if video_path.exists() else None,
+        "camera_id": camera_id,
+        "start_dt": start_dt.isoformat() if start_dt else None,
+        "end_dt_from_name": end_dt.isoformat() if end_dt else None,
+        "fps": fps, "frame_w": W, "frame_h": H, "frames": frame_idx,
+        "processing_s": round(t_total, 1),
+        "fps_processed": round(frame_idx / max(t_total, 1e-6), 2),
+        "night_frame_fraction": round(night_frac, 4),
+        "camera_mode_switches": len(mode_tracker.transitions),
+        "raw_tracks_rows": n_track_rows, "temp_ids": n_temp_ids,
+        "embed_rows": embed_writer.total, "kps_rows": kps_writer.total,
+        "db_mode": db_mode, "interrupted": interrupted,
+        "finished": datetime.now().isoformat(timespec="seconds"),
+    })
+    (outdir / "run_info.json").write_text(json.dumps(run_info, indent=2, ensure_ascii=False))
+
+    if interrupted:
+        # A partial video is never kept: nothing is uploaded, and the next run
+        # of this video clears outdir and starts over.
+        log("Interrupted — skipping upload; this video will be redone from the start.")
+        result.update(status="interrupted")
+        return result
 
     # ── Upload outputs to Drive ───────────────────────────────────────────────
     log("Uploading session outputs to Drive...")
-    dm.sync_db(session_id=session_id)
+    remote_dir = f"outputs/{session_id}"
+    all_uploaded = True
+    if db_mode == "shared":
+        all_uploaded &= bool(dm.sync_db(session_id=session_id))
     # Reproducibility: the exact params.yaml used for this tracking run
     config.save_params_snapshot(dm, session_id, "track")
-    remote_dir = f"outputs/{session_id}"
     pq_files = [p for p in sorted(outdir.glob("embeds_part*.parquet")) +
                            sorted(outdir.glob("kps_part*.parquet")) if p.exists()]
+    session_files = ([outdir / "tracks.db"] if db_mode == "session" else []) + pq_files \
+        + [outdir / "run_info.json"]
     pq_all_uploaded = True
-    for pq_path in pq_files:
-        pq_all_uploaded &= dm.write_file(pq_path, f"{remote_dir}/{pq_path.name}",
-                                         flag="parquet")
+    for f in session_files:
+        ok = dm.write_file(f, f"{remote_dir}/{f.name}", flag="parquet")
+        pq_all_uploaded &= ok
+        result["uploads"].append({"name": f.name, "size": f.stat().st_size, "uploaded": ok})
+    snap = outdir / "params_track.yaml"
+    if snap.exists():
+        result["uploads"].append({"name": snap.name, "size": snap.stat().st_size, "uploaded": True})
+    all_uploaded &= pq_all_uploaded
 
     uploaded_crops: list[str] = []
     crops_all_uploaded = True
@@ -1186,7 +1294,7 @@ def process_video(video_path: "Path", args, dm, db_path: "Path",
             remote_dir, keep=[p.name for p in pq_files],
             patterns=["embeds_part*.parquet", "kps_part*.parquet"])
     else:
-        log("Some parquet uploads were buffered — skipping stale-part cleanup on Drive.")
+        log("Some uploads were buffered — skipping stale-part cleanup on Drive.")
     if crops_all_uploaded:
         # Crops not uploaded this run (save_crops off, or crops_local on — cli.yaml) are
         # still stale if left on Drive from an earlier run: keep=[] removes them.
@@ -1194,29 +1302,32 @@ def process_video(video_path: "Path", args, dm, db_path: "Path",
             f"{remote_dir}/crops", keep=uploaded_crops, patterns=["*.jpg"])
     else:
         log("Some crop uploads were buffered — skipping stale-crop cleanup on Drive.")
+    result["upload_ok"] = bool(all_uploaded and crops_all_uploaded)
 
-    # ── run reconcile.py ──────────────────────────────────────────────────────
-    log("=" * 60)
-    log("Starting reconcile.py ...")
-    log("=" * 60)
-    try:
-        import importlib.util
-        reconcile_path = Path(__file__).parent / "reconcile.py"
-        if not reconcile_path.exists():
-            raise FileNotFoundError(f"reconcile.py not found at {reconcile_path}")
-        spec  = importlib.util.spec_from_file_location("reconcile", reconcile_path)
-        r_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(r_mod)
-        # Same process → same loaded params (including any --params override);
-        # nothing to pass through but the session and the safety switch.
-        r_mod.run(session_id, dry_run=False,
-                  bypass_upload_check=getattr(args, "bypass_upload_check", False))
-    except Exception as exc:
-        log(f"reconcile.py failed: {exc}")
-        log("Tracking output is intact — run reconcile.py manually to retry.")
+    # ── run reconcile.py (db_mode shared only) ────────────────────────────────
+    if db_mode == "session":
+        log("db_mode=session — reconcile not run (identity is a separate step).")
+    else:
+        log("=" * 60)
+        log("Starting reconcile.py ...")
+        log("=" * 60)
+        try:
+            import importlib.util
+            reconcile_path = Path(__file__).parent / "reconcile.py"
+            if not reconcile_path.exists():
+                raise FileNotFoundError(f"reconcile.py not found at {reconcile_path}")
+            spec  = importlib.util.spec_from_file_location("reconcile", reconcile_path)
+            r_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(r_mod)
+            # Same process → same loaded params (including any --params override);
+            # nothing to pass through but the session and the safety switch.
+            r_mod.run(session_id, dry_run=False,
+                      bypass_upload_check=getattr(args, "bypass_upload_check", False))
+        except Exception as exc:
+            log(f"reconcile.py failed: {exc}")
+            log("Tracking output is intact — run reconcile.py manually to retry.")
 
-    result.update(status="ok" if not stop_flag[0] else "interrupted",
-                  frames=frame_idx, duration_s=t_total)
+    result.update(status="ok")
     return result
 
 
@@ -1229,11 +1340,16 @@ def main():
 
     det_path  = config.resolve_path(P.models.detector)
     pose_path = config.resolve_path(P.models.pose) if P.models.pose else None
-    for label, pth in (("models.detector", det_path), ("models.pose", pose_path)):
+    proj_path = config.resolve_path(P.models.embedder_proj)
+    for label, pth in (("models.detector", det_path), ("models.pose", pose_path),
+                       ("models.embedder_proj", proj_path)):
         if pth is not None and not pth.exists():
             print(f"[track] ERROR: {label} not found: {pth} "
                   f"(set it in {config.params_path()})")
+            if label == "models.embedder_proj":
+                print(f"[track]   Create it ONCE with:  python3 embedder_proj.py create {pth}")
             raise SystemExit(1)
+    log(f"db_mode      : {C.db_mode}  (cli.yaml track_and_dump.db_mode)")
 
     # ── Drive setup ───────────────────────────────────────────────────────────
     dm = DriveManager(bypass=args.bypass_upload_check, caller=__file__)
@@ -1259,11 +1375,14 @@ def main():
             raise SystemExit(1)
 
     # ── Pull canonical DB from Drive (once for the whole batch) ──────────────
-    try:
-        db_path = dm.pull_db(allow_stale=False)
-    except DriveUnavailableError as e:
-        print(f"[track] ERROR pulling DB from Drive: {e}")
-        raise SystemExit(1)
+    # db_mode session: never — each video writes its own tracks.db.
+    db_path = None
+    if C.db_mode == "shared":
+        try:
+            db_path = dm.pull_db(allow_stale=False)
+        except DriveUnavailableError as e:
+            print(f"[track] ERROR pulling DB from Drive: {e}")
+            raise SystemExit(1)
 
     # ── Load models once ──────────────────────────────────────────────────────
     log(f"Loading models...")
@@ -1278,7 +1397,12 @@ def main():
         log("  save_masks   : requested but model has no segmentation head — no-op")
     elif C.save_masks:
         log("  save_masks   : ON (QA-only, local disk, never uploaded to Drive)")
-    embedder  = Embedder128(pretrained=True, out_dim=EMBED_DIM).to(device).eval()
+    try:
+        embedder = Embedder128(proj_path, pretrained=True, out_dim=EMBED_DIM).to(device).eval()
+    except (FileNotFoundError, ValueError) as e:
+        raise SystemExit(f"[track] ERROR: {e}")
+    log(f"  embedder     : MobileNetV3-small + frozen projection {proj_path.name} "
+        f"(sha {embedder.proj_sha})")
     pose_model = None
     if pose_path is not None:
         log(f"  pose         : {pose_path}")
@@ -1299,13 +1423,35 @@ def main():
         log("  pose         : none (models.pose is null)")
     log(f"  device       : {device}")
 
+    # ── Provenance shared by every video of this run (→ run_info.json) ───────
+    try:
+        import subprocess as _sp
+        git_commit = _sp.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse",
+                              "--short", "HEAD"], capture_output=True, text=True,
+                             timeout=10).stdout.strip() or None
+    except Exception:
+        git_commit = None
+    import ultralytics as _ul
+    run_meta = {
+        "params_path": str(config.params_path()), "params_sha": params_hash,
+        "detector": str(det_path), "detector_sha": file_sha256(det_path),
+        "pose_model": str(pose_path) if pose_path else None,
+        "pose_sha": file_sha256(pose_path) if pose_path else None,
+        "n_kp": N_KP, "embed_dim": EMBED_DIM,
+        "embedder_proj": str(proj_path), "embedder_proj_sha": embedder.proj_sha,
+        "save_every": P.sampling.save_every, "tracker": config.tracker_path(),
+        "device": device, "git_commit": git_commit,
+        "versions": {"python": platform.python_version(), "torch": torch.__version__,
+                     "ultralytics": _ul.__version__, "opencv": cv2.__version__},
+    }
+
     # ── Graceful stop shared across all videos ────────────────────────────────
     stop_flag = [False]
     def _handle_sigint(sig, frame):
         if not stop_flag[0]:
             stop_flag[0] = True
-            print("\n[track] Ctrl+C received — finishing current video then stopping...",
-                  flush=True)
+            print("\n[track] Ctrl+C received — stopping this video now (nothing is uploaded; "
+                  "it will be redone from the start), then exiting...", flush=True)
     signal.signal(signal.SIGINT, _handle_sigint)
 
     # ── Process each video ────────────────────────────────────────────────────
@@ -1315,7 +1461,8 @@ def main():
             log(f"Batch stopped before {video_path.name} (Ctrl+C).")
             results_summary.append({
                 "status": "skipped", "session_id": "", "frames": 0,
-                "duration_s": 0.0, "error": "batch interrupted"
+                "duration_s": 0.0, "error": "batch interrupted", "video": video_path.name,
+                "upload_ok": False, "uploads": [], "db_mode": C.db_mode,
             })
             _log_to_batch_log(dm, video_path, "", "skipped", 0, 0.0,
                               "batch interrupted by Ctrl+C", params_hash)
@@ -1328,11 +1475,12 @@ def main():
         try:
             result = process_video(video_path, args, dm, db_path,
                                    det_model, embedder, pose_model,
-                                   device, stop_flag)
+                                   device, stop_flag, run_meta)
         except Exception as exc:
             import traceback
             result = {"status": "error", "session_id": "", "frames": 0,
-                      "duration_s": 0.0, "error": str(exc)}
+                      "duration_s": 0.0, "error": str(exc), "video": video_path.name,
+                      "upload_ok": False, "uploads": [], "db_mode": C.db_mode}
             log(f"ERROR processing {video_path.name}: {exc}")
             traceback.print_exc()
 
@@ -1359,6 +1507,24 @@ def main():
             + (f"  {r['frames']} frames  {r['duration_s']:.0f}s" if r["frames"] else "")
             + (f"  ERROR: {r['error']}" if r.get("error") else ""))
     log(f"{'='*60}")
+
+    if args.result_json:
+        out = Path(args.result_json).expanduser()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(out.name + ".tmp")
+        tmp.write_text(json.dumps({"params_sha": params_hash, "run_meta": run_meta,
+                                   "results": results_summary}, indent=2, ensure_ascii=False))
+        tmp.replace(out)
+
+    # Exit code for batch_runner.py: 130 Ctrl+C · 1 a video failed ·
+    # 2 tracked but an upload was buffered for retry · 0 everything ok + uploaded
+    statuses = {r["status"] for r in results_summary}
+    if stop_flag[0] or statuses & {"interrupted", "skipped"}:
+        raise SystemExit(130)
+    if "error" in statuses:
+        raise SystemExit(1)
+    if not all(r.get("upload_ok") for r in results_summary):
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":
