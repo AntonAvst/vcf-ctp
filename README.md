@@ -36,7 +36,7 @@ Two YAML files hold every setting; scripts keep no defaults of their own.
 - Local (`~/thesis_workspace/vcf-ctp/data/`) is a write buffer for the current session only
 - Dirty flags (`db`, `parquet`, `gallery`) block downstream read scripts when local writes are unsynced
 - Upload failures are buffered locally (`.buffer/pending/`) and retried automatically
-- All uploads logged locally to `upload_log_staging.csv`; flushed to `upload_log.csv` on Drive in a single round-trip at end of batch — never once per file
+- All uploads logged locally to `upload_log_staging.csv`; flushed to `upload_log.csv` on Drive in a single round-trip at end of batch — never once per file. `processing_log.csv` rows are staged and merged the same way (`stage_processing_row` / `flush_processing_log`). Merges are safe with several processes at once (file locks), never rewrite a Drive log that couldn't be read first (a failed pull used to replace the whole log with just the new rows), and put the rows back in staging if the merge fails
 - Graceful Ctrl+C: finishes the current file, flushes staged log rows, then exits cleanly
 - Storage settings live in `config/cli.yaml` → `storage:` (module constants are derived from it at import):
 
@@ -136,7 +136,7 @@ All blocked scripts accept `--bypass_upload_check` to skip the flag check and pr
   - `session` (default, batch Phase 1) — each video writes its own `outputs/<sid>/tracks.db` (its `raw_tracks` + its `video_sessions` row), uploaded next to its parquets. The canonical `calving_project.db` is never pulled or pushed, and reconcile is **not** run — identity is a separate, later step over all sessions (see Key Design Decision 32). `display_tracks.py`, `assign_identity.py`, `pipeline_check.py` and `reconcile.py` still read the canonical DB, so they don't see these sessions yet (Phase 2).
   - `shared` — the old behaviour: pull the canonical DB, write into it, push it, run reconcile.
 - **Per-session outputs** (`outputs/<sid>/`, local then Drive): `tracks.db` (session mode), `embeds_part*.parquet`, `kps_part*.parquet`, `params_track.yaml`, `run_info.json` (model paths + sha256 of detector / pose / projection, params hash, git commit, versions, fps, frame size, row counts, night fraction), and `track_log.txt` (added by `batch_runner.py`)
-- **Exit code** (for `batch_runner.py`): `0` every video ok and uploaded · `1` a video failed · `2` tracked but an upload was buffered for retry · `130` Ctrl+C. `--result_json PATH` writes each video's result (status, session_id, frames, every uploaded file with its size).
+- **Exit code** (for `batch_runner.py`): `0` every video ok and uploaded · `1` a video failed · `2` tracked but an upload was buffered for retry · `130` Ctrl+C. `--result_json PATH` writes each video's result (status, session_id, frames, every uploaded file with its size). `--runner_logs` leaves `processing_log.csv` / `upload_log.csv` to the calling `batch_runner.py`.
 - Refuses to start if the pose model's keypoint count (`kpt_shape`) differs from `schema.N_KP`, and stops on any frame where it does — mismatched keypoints are never padded or truncated (an earlier `np.resize` silently filled a 19-kp model's output to 26 by repeating keypoints 0–6). Until the 26-kp model is ready, use `models.pose: null`.
 - **Detector accepts either a plain detection model or a YOLO-seg (instance segmentation) model** — same `models.detector` setting in params.yaml, auto-detected via `det_model.task` at load time (logged at startup: `det. task : detect|segment`)
   - **Segmentation model loaded** → `r.masks.xy` polygons are extracted per detection (same index order as `r.boxes`) and used to build **background-removed crops for the embedder only** (`masked_crops_from_polys()`), fixing background contamination in ReID embeddings. Pose-model input and saved crop JPEGs (`save_crops`) deliberately keep using raw bbox crops — unaffected, so the existing pose model's input distribution doesn't shift.
@@ -179,15 +179,29 @@ Reconcile thresholds are no longer passed by `track_and_dump.py` — reconcile r
 ---
 
 ### `batch_runner.py` — unattended Phase 1 over the Drive zips
-- Runs every video in the `.zip` files under Drive `raw_data/` (recursive) through `track_and_dump.py`, one video at a time, resumably. Needs `db_mode: session`.
-- Per zip (oldest name first): download → for each video: check disk → extract **only that video** → run `track_and_dump.py` in its own process (a crash, leak or OOM can't affect the next video) → check every output file is on Drive with the right size, re-uploading from the local copy if not → upload the video's log as `track_log.txt` → delete the extracted video and the local outputs. The zip is deleted once all its videos are handled. Disk at any moment: one zip + one video + one video's outputs.
+- Runs every video in the `.zip` files under Drive `raw_data/` (recursive) through `track_and_dump.py`, several videos at a time, resumably. Needs `db_mode: session`.
+- Per zip (oldest name first): download → for each video, as soon as a worker slot is free: check disk → extract **only that video** → run `track_and_dump.py` in its own process (a crash, leak or OOM can't affect another video) → check every output file is on Drive with the right size, re-uploading from the local copy if not → upload the video's log as `track_log.txt` → delete the extracted video and the local outputs. The zip is deleted once all its videos are handled; the next zip is downloaded while the current zip's last videos still track (at most two zips on disk).
+- **Workers:** `run --workers N` (0–4) writes `<staging>/WORKERS`; the file is re-read continuously, so the count can be changed while it runs (`echo 1 > ~/thesis_workspace/batch/WORKERS` by day, `2` at night, `0` = pause after the running videos — e.g. to train a model on the GPU). A running video is never interrupted by a change. Measured on the laptop (GTX 1650 Ti, 12 threads): one tracker uses ~1.2 CPU cores and ~44% of the GPU, so 2 workers is the sweet spot (≈1.7× throughput); a 3rd mostly queues for the GPU.
+- **Drive logs with parallel workers:** the trackers run with `--runner_logs`, so the runner is the only process writing `processing_log.csv`, and it merges `upload_log.csv`. drive_manager's staged-log merge is locked and never rewrites a Drive log it couldn't read first (see drive_manager).
 - **Resumable:** `<staging>/state.json` (default `~/thesis_workspace/batch/`) records every source and video. After a crash, reboot or Ctrl+C the same command continues: done videos are skipped; an interrupted one starts over. Videos are keyed by file name, so the same video in two sources is processed once.
-- **Failures:** a video that fails is retried once (`--max-attempts 2`), then left as `failed` and the batch moves on; `status` lists failures with their logs; `retry NAME|all` makes them eligible again. A video whose outputs can't be verified on Drive (outage) stays `upload_pending` with its local outputs kept, and is re-checked later in the run and on the next run. Its re-uploads use rclone directly (not drive_manager's buffer, which would copy every failed file again into `.buffer/pending/`).
+- **Failures:** a video that fails is retried once (`--max-attempts 2`), then left as `failed` and the batch moves on; `status` lists failures with their logs; `retry NAME|all` makes them eligible again.
+- **Continuity:**
+
+| Event | What happens |
+|---|---|
+| `WORKERS=0` | running videos finish and upload; no new ones start; the runner waits (`echo 2` resumes) |
+| `STOP` file | running videos finish and upload, then the runner exits |
+| Ctrl+C | running videos are dropped at once → `pending` (no attempt counted), redone next run |
+| Restart / power cut | the next run finds them `running` → `pending`, redone; half-extracted videos and `.part` downloads are deleted, a complete downloaded zip is reused; finished videos are safe (`done` = verified on Drive) |
+| Internet / Drive down | tracking continues; a finished video whose outputs can't be verified becomes `upload_pending` (local outputs kept — no second copy in `.buffer/pending/`, trackers run with `write_file._no_buffer`) and is re-checked in the background every 10 min; zip downloads back off 15 min → 30 min → … ≤ 1 h and are never given up; Drive logs keep unsent rows; once everything is tracked the runner keeps re-checking for `--upload-wait-hours` (12) before exiting |
+| Started while offline | continues with the zips already in `state.json` |
+
+  `state.json` is written atomically (temp file + rename), so a crash never leaves it half-written. Re-uploads use rclone directly, not drive_manager's buffer.
 - **Disk guard:** before downloading a zip or extracting a video, waits (re-checking every 10 min) until the step's size + `--min-free-gb` (25) is free — inside WSL and on `--host-path` (`/mnt/d`: WSL's virtual disk can only grow into what the Windows drive has free; `df` inside WSL shows the virtual size, not that).
-- **Stopping:** `touch ~/thesis_workspace/batch/STOP` → finishes the current video, then stops (delete the file before restarting). Ctrl+C → stops now; the current video is redone next time.
+- **Stopping:** `touch ~/thesis_workspace/batch/STOP` → finishes the running videos, starts no new ones, then exits (delete the file before restarting). Ctrl+C → stops now; the running videos are redone next time. Local sources (`--local-zip`, `--local-videos`) are only processed in runs that name them again.
 - **Local sources** (read only, never deleted): `--local-zip ZIP`, `--local-videos DIR` (e.g. to re-track the June 17 videos). `--no-drive-zips` ignores Drive; `--only 20260723.zip` limits a run to named sources.
 - Commands: `plan` (sources + sizes, nothing downloaded) · `run` · `status` (per-zip progress, hours done, ETA from the speed so far, failures, disk) · `retry`.
-- Run it in `tmux`; logs: `<staging>/batch_runner.log` + `<staging>/logs/<video>.log`.
+- Run it in `tmux`, ideally as `nice -n 10 python3 batch_runner.py run --workers 2` so interactive use keeps CPU priority; logs: `<staging>/batch_runner.log` + `<staging>/logs/<video>.log` (full tracker output: `tail -f`). **Progress:** every `--progress-every` seconds (default 60; 0 = off) the run prints one line per running video — `45% 383,120/850,767 frames · 31.6 fps · 3:45:10 left` — read from the tracker's progress bar, which redraws every 30 s; `status` shows the same for the running videos.
 
 ---
 

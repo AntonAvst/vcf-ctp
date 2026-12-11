@@ -42,6 +42,7 @@ Requirements: rclone configured with remote named "thesis_google_drive"
 """
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
@@ -50,6 +51,7 @@ import subprocess
 import sys
 import re
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -101,6 +103,14 @@ FAILURES_LOG        = BUFFER_DIR / "upload_failures.log"
 BYPASS_LOG          = BUFFER_DIR / "bypass_warnings.log"
 DRIVE_UPLOAD_LOG    = "upload_log.csv"    # relative path on Drive
 LOCAL_UPLOAD_LOG    = BUFFER_DIR / "upload_log_staging.csv"  # local append-only staging
+UPLOAD_LOG_HEADER   = "timestamp,caller,filename,drive_dest,size_bytes,status,attempt_number"
+
+# processing_log.csv — one row per processed video (track_and_dump.py, or
+# batch_runner.py when it runs several videos in parallel)
+DRIVE_PROCESSING_LOG    = "processing_log.csv"
+LOCAL_PROCESSING_STAGING = BUFFER_DIR / "_batch_log_staging.csv"
+PROCESSING_LOG_HEADER   = ("timestamp,session_id,filename,status,"
+                           "frames,duration_s,fps_processed,error,params_hash")
 
 # Sync-status flag files
 _FLAG_FILES = {
@@ -184,6 +194,80 @@ def _log_bypass(caller: str, flag: str) -> None:
         f.write(line)
 
 
+# ── Staged CSV logs (upload_log.csv, processing_log.csv) ─────────────────────
+# Rows are appended to a local staging file and merged into the Drive copy in
+# one round-trip (pull → append → push). Several processes may run at once
+# (batch_runner.py --workers), so:
+#   - staging appends / reads are serialised with a lock file,
+#   - a whole merge holds a second lock, so two merges never interleave
+#     (each would otherwise push a copy missing the other's rows),
+#   - the Drive copy is only rewritten after it was actually read: a failed
+#     pull that isn't "not found" aborts the merge (it used to fall through
+#     and replace the whole Drive log with just the new rows),
+#   - rows are put back in staging if the merge fails, for the next one.
+
+@contextmanager
+def _file_lock(name: str):
+    BUFFER_DIR.mkdir(parents=True, exist_ok=True)
+    with open(BUFFER_DIR / name, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _append_staged(staging: Path, header: str, row: str) -> None:
+    with _file_lock(".staging.lock"):
+        header_needed = not staging.exists() or staging.stat().st_size == 0
+        with open(staging, "a", encoding="utf-8") as f:
+            if header_needed:
+                f.write(header + "\n")
+            f.write(row.rstrip("\n") + "\n")
+
+
+def _merge_staged_into_drive(staging: Path, drive_rel: str, header: str, label: str,
+                             upgrade=None) -> None:
+    with _file_lock(".drive_log_merge.lock"):
+        with _file_lock(".staging.lock"):
+            if not staging.exists() or staging.stat().st_size == 0:
+                return
+            lines = [l for l in staging.read_text(encoding="utf-8").splitlines()
+                     if l and not l.startswith("timestamp,")]
+            staging.write_text("")
+        if not lines:
+            return
+        work = BUFFER_DIR / f"_{Path(drive_rel).stem}_full.csv"
+        ok = False
+        try:
+            work.unlink(missing_ok=True)
+            got, not_found = _rclone_download(_drive_path(drive_rel), work, timeout=60)
+            if not got and not not_found:
+                raise RuntimeError("could not read the Drive copy — not rewriting it")
+            if not got:
+                work.write_text(header + "\n", encoding="utf-8")
+            elif upgrade is not None:
+                upgrade(work)
+            with open(work, "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            r = subprocess.run(["rclone", "copyto", str(work), _drive_path(drive_rel)],
+                               capture_output=True, text=True, timeout=120)
+            if r.returncode != 0:
+                raise RuntimeError(f"push failed: {(r.stderr or '').strip()[-200:]}")
+            ok = True
+            _log(f"{label} synced to Drive ({len(lines)} new row(s))")
+        except Exception as e:
+            _log(f"{label} sync failed (non-fatal; {len(lines)} row(s) kept for the next sync): {e}")
+        finally:
+            if not ok:
+                with _file_lock(".staging.lock"):
+                    later = (staging.read_text(encoding="utf-8").splitlines()
+                             if staging.exists() else [])
+                    later = [l for l in later if l and not l.startswith("timestamp,")]
+                    staging.write_text(header + "\n" + "\n".join(lines + later) + "\n",
+                                       encoding="utf-8")
+
+
 def _log_upload_success(caller: str, filename: str, drive_dest: str,
                          size_bytes: int, attempt: int) -> None:
     """
@@ -191,15 +275,9 @@ def _log_upload_success(caller: str, filename: str, drive_dest: str,
     Never touches Drive directly — call _flush_upload_log() once at end of
     a batch (or after a single upload) to push the staged rows to Drive.
     """
-    BUFFER_DIR.mkdir(parents=True, exist_ok=True)
-    header_needed = (not LOCAL_UPLOAD_LOG.exists()
-                     or LOCAL_UPLOAD_LOG.stat().st_size == 0)
     ts  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    row = f"{ts},{caller},{filename},{drive_dest},{size_bytes},success,{attempt}\n"
-    with open(LOCAL_UPLOAD_LOG, "a") as f:
-        if header_needed:
-            f.write("timestamp,caller,filename,drive_dest,size_bytes,status,attempt_number\n")
-        f.write(row)
+    _append_staged(LOCAL_UPLOAD_LOG, UPLOAD_LOG_HEADER,
+                   f"{ts},{caller},{filename},{drive_dest},{size_bytes},success,{attempt}")
 
 
 def _flush_upload_log() -> None:
@@ -209,45 +287,45 @@ def _flush_upload_log() -> None:
     Called once at the end of a batch or after a single non-batch upload.
     Safe to call even if the staging file is empty — exits early.
     """
-    if not LOCAL_UPLOAD_LOG.exists() or LOCAL_UPLOAD_LOG.stat().st_size == 0:
+    _merge_staged_into_drive(LOCAL_UPLOAD_LOG, DRIVE_UPLOAD_LOG, UPLOAD_LOG_HEADER,
+                             "Upload log")
+
+
+def stage_processing_row(session_id: str, filename: str, status: str, frames: int,
+                         duration_s: float, error: str = "", params_hash: str = "") -> None:
+    """Stage one processing_log.csv row (one processed video) locally."""
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    fps_proc = f"{frames / max(duration_s, 1e-6):.1f}" if frames else "0"
+    error = (error or "").replace(",", ";").replace("\n", " ")   # keep the CSV row intact
+    _append_staged(LOCAL_PROCESSING_STAGING, PROCESSING_LOG_HEADER,
+                   f"{ts},{session_id},{filename},{status},{frames},{duration_s:.1f},"
+                   f"{fps_proc},{error},{params_hash}")
+
+
+def _upgrade_processing_log(path: Path) -> None:
+    """processing_log.csv written before params_hash existed has 8 columns.
+    Rewrite its header to the current one and pad old rows with an empty
+    params_hash, so every row keeps the same column count."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not lines or lines[0] == PROCESSING_LOG_HEADER:
         return
+    n_cols = PROCESSING_LOG_HEADER.count(",") + 1
+    out = [PROCESSING_LOG_HEADER]
+    for l in lines[1:]:
+        if not l:
+            continue
+        missing = n_cols - (l.count(",") + 1)
+        out.append(l + "," * max(missing, 0))
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    _log(f"processing_log.csv: upgraded header to include params_hash "
+         f"({len(out) - 1} existing row(s) padded)")
 
-    drive_log_path = f"{DRIVE_ROOT}/{DRIVE_UPLOAD_LOG}"
-    local_full     = BUFFER_DIR / "_upload_log_full.csv"
-    header         = "timestamp,caller,filename,drive_dest,size_bytes,status,attempt_number\n"
 
-    try:
-        # Pull existing Drive log (may not exist on first run — that's fine)
-        subprocess.run(
-            ["rclone", "copyto", drive_log_path, str(local_full)],
-            capture_output=True, timeout=30
-        )
-        if not local_full.exists() or local_full.stat().st_size == 0:
-            with open(local_full, "w") as f:
-                f.write(header)
-
-        # Append staged rows (strip duplicate header if staging file has one)
-        staged = LOCAL_UPLOAD_LOG.read_text()
-        lines  = staged.splitlines()
-        # Drop header line from staged rows if present
-        data_lines = [l for l in lines
-                      if l and not l.startswith("timestamp,")]
-        if data_lines:
-            with open(local_full, "a") as f:
-                f.write("\n".join(data_lines) + "\n")
-
-        # Push merged log back to Drive
-        subprocess.run(
-            ["rclone", "copyto", str(local_full), drive_log_path],
-            capture_output=True, timeout=60
-        )
-
-        # Clear the staging file after successful push
-        LOCAL_UPLOAD_LOG.write_text("")
-        _log(f"Upload log synced to Drive ({len(data_lines)} new row(s))")
-
-    except Exception as e:
-        _log(f"Upload log sync failed (non-fatal): {e}")
+def flush_processing_log() -> None:
+    """Merge staged processing_log.csv rows into the Drive copy (one round-trip)."""
+    _merge_staged_into_drive(LOCAL_PROCESSING_STAGING, DRIVE_PROCESSING_LOG,
+                             PROCESSING_LOG_HEADER, "Processing log",
+                             upgrade=_upgrade_processing_log)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -590,9 +668,15 @@ def write_file(local_path: Path, drive_relative_dest: str,
                  f"{local_path.name}")
             time.sleep(wait)
 
+    _log_failure(caller_name, drive_dest, size_bytes, last_error)
+    # write_file._no_buffer (set by track_and_dump.py --runner_logs): the caller
+    # keeps the local file and retries itself — don't also copy it into
+    # .buffer/pending/, which during a long outage would duplicate every output.
+    if getattr(write_file, "_no_buffer", False):
+        _log(f"Upload failed after 3 attempts: {local_path.name} (left for the caller to retry)")
+        return False
     # All attempts failed — buffer the file
     _log(f"Upload failed after 3 attempts: {local_path.name} → buffered")
-    _log_failure(caller_name, drive_dest, size_bytes, last_error)
     _buffer_file(local_path, drive_dest, caller_name, size_bytes, last_error)
     # flag stays dirty
     return False

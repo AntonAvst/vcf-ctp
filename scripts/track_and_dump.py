@@ -62,9 +62,6 @@ except Exception as _e:
     _VISION_AVAILABLE = False
     _VISION_IMPORT_ERROR = _e
 
-DRIVE_BATCH_LOG = "processing_log.csv"   # append-only log on Drive
-BATCH_LOG_HEADER = ("timestamp,session_id,filename,status,"
-                    "frames,duration_s,fps_processed,error,params_hash")
 VIDEO_EXTENSIONS = {".mp4", ".ts", ".avi", ".mov", ".mkv"}
 
 # Cameras (names as they appear in filenames + ASCII session-id codes) come
@@ -231,6 +228,10 @@ def parse_args():
     ap.add_argument("--bypass_upload_check", action="store_true",
                     help="Skip dirty-flag check when reading from Drive "
                          "(proceeds with potentially stale data — use with caution)")
+    ap.add_argument("--runner_logs", action="store_true",
+                    help="Leave processing_log.csv and upload_log.csv to the calling "
+                         "batch_runner.py (several videos run at once; one writer avoids "
+                         "lost rows). Upload rows are still staged locally.")
     ap.add_argument("--result_json", default=None, metavar="PATH",
                     help="Write each video's result (status, session_id, frames, uploaded "
                          "files with sizes, ...) to this JSON file — used by batch_runner.py")
@@ -656,73 +657,17 @@ class MaskWriter:
 def _log_to_batch_log(dm, video_path: "Path", session_id: str,
                        status: str, frames: int, duration_s: float,
                        error: str = "", params_hash: str = "") -> None:
-    """Append one row to processing_log.csv on Drive (batch-mode, single flush)."""
-    from drive_manager import LOCAL_UPLOAD_LOG, _flush_upload_log, BUFFER_DIR
+    """Stage one processing_log.csv row locally (drive_manager); flushed to
+    Drive once at the end by _flush_batch_log()."""
     import drive_manager as _dm_mod
-
-    BUFFER_DIR.mkdir(parents=True, exist_ok=True)
-    local_log = BUFFER_DIR / "_batch_log_staging.csv"
-    header_needed = not local_log.exists() or local_log.stat().st_size == 0
-    ts  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    fps_proc = f"{frames/max(duration_s,1e-6):.1f}" if frames else "0"
-    error = error.replace(",", ";").replace("\n", " ")   # keep the CSV row intact
-    row = (f"{ts},{session_id},{video_path.name},{status},"
-           f"{frames},{duration_s:.1f},{fps_proc},{error},{params_hash}\n")
-    with open(local_log, "a") as f:
-        if header_needed:
-            f.write(BATCH_LOG_HEADER + "\n")
-        f.write(row)
-
-
-def _upgrade_batch_log(path: "Path") -> None:
-    """processing_log.csv written before params_hash existed has 8 columns.
-    Rewrite its header to the current one and pad old rows with an empty
-    params_hash, so every row keeps the same column count."""
-    lines = path.read_text().splitlines()
-    if not lines or lines[0] == BATCH_LOG_HEADER:
-        return
-    n_cols = BATCH_LOG_HEADER.count(",") + 1
-    out = [BATCH_LOG_HEADER]
-    for l in lines[1:]:
-        if not l:
-            continue
-        missing = n_cols - (l.count(",") + 1)
-        out.append(l + "," * max(missing, 0))
-    path.write_text("\n".join(out) + "\n")
-    log(f"processing_log.csv: upgraded header to include params_hash "
-        f"({len(out) - 1} existing row(s) padded)")
+    _dm_mod.stage_processing_row(session_id, video_path.name, status, frames,
+                                 duration_s, error, params_hash)
 
 
 def _flush_batch_log(dm) -> None:
-    """Push the local batch log staging file to Drive (one round-trip)."""
-    import subprocess, drive_manager as _dm_mod
-    from drive_manager import BUFFER_DIR, DRIVE_ROOT
-
-    local_staging = BUFFER_DIR / "_batch_log_staging.csv"
-    if not local_staging.exists() or local_staging.stat().st_size == 0:
-        return
-
-    drive_dest    = f"{DRIVE_ROOT}/{DRIVE_BATCH_LOG}"
-    local_full    = BUFFER_DIR / "_batch_log_full.csv"
-    try:
-        subprocess.run(["rclone", "copyto", drive_dest, str(local_full)],
-                       capture_output=True, timeout=30)
-        if not local_full.exists() or local_full.stat().st_size == 0:
-            with open(local_full, "w") as f:
-                f.write(BATCH_LOG_HEADER + "\n")
-        else:
-            _upgrade_batch_log(local_full)
-        staged_lines = [l for l in local_staging.read_text().splitlines()
-                        if l and not l.startswith("timestamp,")]
-        if staged_lines:
-            with open(local_full, "a") as f:
-                f.write("\n".join(staged_lines) + "\n")
-        subprocess.run(["rclone", "copyto", str(local_full), drive_dest],
-                       capture_output=True, timeout=60)
-        local_staging.write_text("")
-        log(f"Batch log synced to Drive ({len(staged_lines)} new row(s))")
-    except Exception as e:
-        log(f"Batch log sync failed (non-fatal): {e}")
+    """Push the staged processing_log.csv rows to Drive (one round-trip)."""
+    import drive_manager as _dm_mod
+    _dm_mod.flush_processing_log()
 
 
 def process_video(video_path: "Path", args, dm, db_path: "Path | None",
@@ -939,8 +884,11 @@ def process_video(video_path: "Path", args, dm, db_path: "Path | None",
             kps_writer.flush(kps_rows);     kps_rows.clear()
             if mask_writer is not None:
                 mask_writer.flush(mask_rows); mask_rows.clear()
+            # refresh=False: the bar redraws on its own schedule (mininterval —
+            # batch_runner sets TQDM_MININTERVAL), not on every flush, so a
+            # 9-hour video's log stays small
             pbar.set_postfix(frames=frame_idx,
-                             fps=f"{frame_idx/max(time()-t_start,1e-6):.1f}")
+                             fps=f"{frame_idx/max(time()-t_start,1e-6):.1f}", refresh=False)
             windows_since_flush = 0
 
     # ── main frame loop ───────────────────────────────────────────────────────
@@ -1269,6 +1217,7 @@ def process_video(video_path: "Path", args, dm, db_path: "Path | None",
         if crop_files:
             log(f"Uploading {len(crop_files)} crop(s) to Drive...")
             from drive_manager import write_file as _wf, _flush_upload_log
+            _prev_batch_mode = getattr(_wf, "_batch_mode", False)
             _wf._batch_mode = True
             try:
                 for cf in crop_files:
@@ -1276,8 +1225,9 @@ def process_video(video_path: "Path", args, dm, db_path: "Path | None",
                                               caller=__file__)
                     uploaded_crops.append(cf.name)
             finally:
-                _wf._batch_mode = False
-            _flush_upload_log()
+                _wf._batch_mode = _prev_batch_mode
+            if not _prev_batch_mode:
+                _flush_upload_log()
     elif crops_dir and C.crops_local:
         log(f"crops_local=True — crops kept locally only: {crops_dir}")
 
@@ -1353,6 +1303,13 @@ def main():
 
     # ── Drive setup ───────────────────────────────────────────────────────────
     dm = DriveManager(bypass=args.bypass_upload_check, caller=__file__)
+    if args.runner_logs:
+        # batch_runner.py merges the staged upload rows into upload_log.csv itself
+        import drive_manager as _dm_mod
+        _dm_mod.write_file._batch_mode = True
+        # ... and retries failed uploads from the local outputs itself: no
+        # second copy in .buffer/pending/
+        _dm_mod.write_file._no_buffer = True
 
     # ── Resolve source → list of video files ─────────────────────────────────
     source = Path(args.source).expanduser().resolve()
@@ -1464,8 +1421,9 @@ def main():
                 "duration_s": 0.0, "error": "batch interrupted", "video": video_path.name,
                 "upload_ok": False, "uploads": [], "db_mode": C.db_mode,
             })
-            _log_to_batch_log(dm, video_path, "", "skipped", 0, 0.0,
-                              "batch interrupted by Ctrl+C", params_hash)
+            if not args.runner_logs:
+                _log_to_batch_log(dm, video_path, "", "skipped", 0, 0.0,
+                                  "batch interrupted by Ctrl+C", params_hash)
             continue
 
         log(f"\n{'='*60}")
@@ -1485,13 +1443,15 @@ def main():
             traceback.print_exc()
 
         results_summary.append(result)
-        _log_to_batch_log(dm, video_path,
-                          result["session_id"], result["status"],
-                          result["frames"],     result["duration_s"],
-                          result.get("error", ""), params_hash)
+        if not args.runner_logs:
+            _log_to_batch_log(dm, video_path,
+                              result["session_id"], result["status"],
+                              result["frames"],     result["duration_s"],
+                              result.get("error", ""), params_hash)
 
     # ── Flush batch log to Drive ──────────────────────────────────────────────
-    _flush_batch_log(dm)
+    if not args.runner_logs:
+        _flush_batch_log(dm)
 
     # ── Print batch summary ───────────────────────────────────────────────────
     log(f"\n{'='*60}")

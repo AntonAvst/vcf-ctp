@@ -1,52 +1,66 @@
 #!/usr/bin/env python3
 """
 batch_runner.py — run every video in the Drive zips through track_and_dump.py,
-unattended and resumable (batch Phase 1: tracking only).
+unattended, resumable, several videos at a time (batch Phase 1: tracking only).
 
 For each zip (oldest name first):
-    download it → for each video inside:
+    download it → for each video inside, as soon as a worker slot is free:
         check disk space → extract ONLY that video → run track_and_dump.py on it
-        (its own process: a crash or leak can't affect the next video)
+        (its own process: a crash, leak or OOM can't affect another video)
         → check every output file arrived on Drive with the right size
         → delete the extracted video and the local outputs
     → delete the zip once all its videos are done.
+While the last videos of a zip are still tracking, the next zip is downloaded
+(at most two zips on disk), so no worker sits idle at a zip boundary.
 
-At any moment the disk holds one zip, one extracted video and one video's
-outputs. Everything is recorded in <staging>/state.json, so after a crash,
-reboot or Ctrl+C the same command picks up where it stopped: finished videos
-are skipped, an interrupted one starts over (a partial video is never kept).
+Workers (videos tracked at the same time) can be changed WHILE it runs:
+    echo 1 > ~/thesis_workspace/batch/WORKERS    # e.g. daytime, using the laptop
+    echo 2 > ~/thesis_workspace/batch/WORKERS    # nights
+    echo 0 > ~/thesis_workspace/batch/WORKERS    # pause after the running video(s)
+A running video is never interrupted by this; the new number applies as
+slots free up. `run --workers N` sets the file at start (default: keep it, or 1).
+
+Everything is recorded in <staging>/state.json, so after a crash, reboot or
+Ctrl+C the same command picks up where it stopped: finished videos are
+skipped, interrupted ones start over (a partial video is never kept).
 
 Requires cli.yaml track_and_dump.db_mode: session (each video writes its own
 tracks.db; the shared DB is never touched and reconcile is not run).
 
 Usage (from scripts/):
     python3 batch_runner.py plan                     # what would run, nothing downloaded
-    python3 batch_runner.py run                      # everything under raw_data/ on Drive
+    python3 batch_runner.py run --workers 2          # everything under raw_data/ on Drive
     python3 batch_runner.py run --only 20260723.zip  # just these zips (pilot)
     python3 batch_runner.py run --local-zip ~/zip_probe/20260723.zip --no-drive-zips
     python3 batch_runner.py run --local-videos ~/thesis_workspace/raw_data/videos
     python3 batch_runner.py status                   # progress, failures, ETA, disk
     python3 batch_runner.py retry VIDEO_NAME|all     # make failed videos eligible again
 
-    Pause gracefully (finish the current video, then stop):
-        touch ~/thesis_workspace/batch/STOP          # delete the file before restarting
-    Stop now: Ctrl+C (the current video is dropped and redone on the next run).
+    Stop after the running video(s), then exit:  touch ~/thesis_workspace/batch/STOP
+                                                 (delete the file before restarting)
+    Stop now: Ctrl+C (running videos are dropped and redone on the next run).
+    Progress: the run prints each running video's % / frames / fps / time left
+    every --progress-every seconds (default 60); `status` shows the same.
+    Full tracker output of one video:  tail -f ~/thesis_workspace/batch/logs/<video>.log
 
 Local sources are never deleted: --local-zip files and --local-videos folders
 are read only. Only zips this script downloaded itself are removed.
-Run it inside tmux so closing the terminal doesn't stop it.
+Run it inside tmux (and with `nice -n 10` to keep the laptop responsive).
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures as cf
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from datetime import datetime
@@ -61,14 +75,23 @@ import drive_manager as dmod                    # noqa: E402  (reads cli.yaml st
 VIDEO_EXTENSIONS = {".mp4", ".ts", ".avi", ".mov", ".mkv"}
 STATE_VERSION = 1
 GB = 1e9
+MAX_WORKERS = 4            # hard cap whatever the WORKERS file says
+MAX_ZIPS_ON_DISK = 2       # the current zip + the next one (prefetch)
 
-# Disk estimate for one video while it is processed: the extracted video, plus
-# its outputs (measured ~0.6 × the video's size), plus room for tracks.db.
+# Disk reserved per running video: its outputs grow to ~0.6 × the video's
+# size while it tracks (measured); 1.0 leaves room for tracks.db and slack.
 OUTPUT_FACTOR = 1.0
-WAIT_FOR_DISK_S = 600
+POLL_S = 15
+# Retries while Drive / the network is unavailable (env overrides are for tests)
+UPLOAD_RETRY_EVERY_S = int(os.environ.get("BATCH_RETRY_S", 600))       # upload_pending re-checks
+DOWNLOAD_BACKOFF_S = int(os.environ.get("BATCH_DL_BACKOFF_S", 900))      # 15 min, 30 min, ...
+DOWNLOAD_BACKOFF_MAX_S = 3600                                            # ... at most 1 h apart
+TQDM_REDRAW_S = 30          # how often a tracker writes its progress bar to its log
 
 _stop = {"now": False}
-_child: dict = {"proc": None}
+_procs: set = set()                 # running child processes (trackers, rclone downloads)
+_dl_procs: set = set()              # just the downloads (STOP cancels these, not trackers)
+_procs_lock = threading.Lock()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -78,13 +101,15 @@ _child: dict = {"proc": None}
 class Log:
     def __init__(self, path: Path):
         self.path = path
+        self.lock = threading.Lock()
         path.parent.mkdir(parents=True, exist_ok=True)
 
     def __call__(self, msg: str) -> None:
         line = f"{datetime.now():%Y-%m-%d %H:%M:%S} [batch] {msg}"
-        print(line, flush=True)
-        with open(self.path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        with self.lock:
+            print(line, flush=True)
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
 
 
 def fmt_gb(n) -> str:
@@ -95,7 +120,7 @@ def fmt_h(seconds) -> str:
     seconds = int(seconds or 0)
     d, rem = divmod(seconds, 86400)
     h, m = rem // 3600, (rem % 3600) // 60
-    return (f"{d}d {h}h" if d else f"{h}h {m:02d}m")
+    return f"{d}d {h}h" if d else f"{h}h {m:02d}m"
 
 
 def free_bytes(path: Path) -> int:
@@ -124,8 +149,57 @@ def zip_member_name(info: zipfile.ZipInfo) -> str:
     return name
 
 
+_TQDM_RE = re.compile(r"(\d+)%\|[^|]*\|\s*(\d+)/(\d+)\s*\[([0-9:]+)<([0-9:?]+),\s*([\d.]+)\s*frame/s")
+
+
+def tracker_progress(log_path: Path) -> str | None:
+    """The newest progress-bar state in a tracker's log, e.g.
+    '45% 383,120/850,767 frames · 31.6 fps · 3:45:10 left' — or None before
+    the first bar (models still loading)."""
+    try:
+        size = log_path.stat().st_size
+        with open(log_path, "rb") as f:
+            f.seek(max(0, size - 16384))
+            tail = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for chunk in reversed(re.split(r"[\r\n]", tail)):
+        m = _TQDM_RE.search(chunk)
+        if m:
+            pct, done, total, _elapsed, left, fps = m.groups()
+            return (f"{pct:>3}% {int(done):,}/{int(total):,} frames · {float(fps):.1f} fps · "
+                    f"{left} left")
+    if "===== " in tail and "Processing:" not in tail:
+        return "loading models…"
+    return f"tracking started — first progress figures within {TQDM_REDRAW_S} s"
+
+
+def _register(proc, download: bool = False) -> None:
+    with _procs_lock:
+        _procs.add(proc)
+        if download:
+            _dl_procs.add(proc)
+
+
+def _unregister(proc) -> None:
+    with _procs_lock:
+        _procs.discard(proc)
+        _dl_procs.discard(proc)
+
+
+def _cancel_downloads() -> None:
+    with _procs_lock:
+        procs = list(_dl_procs)
+    for proc in procs:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# State
+# State — only the main thread changes it; worker threads return results
 # ─────────────────────────────────────────────────────────────────────────────
 
 class State:
@@ -193,28 +267,38 @@ def drive_list_files(rel_dir: str) -> dict[str, int] | None:
     return out
 
 
-def drive_download(rel: str, dest: Path, size: int, log: Log) -> bool:
+def drive_download(rel: str, dest: Path, size: int, log: Log, cancel: threading.Event) -> bool:
     """Download DRIVE_ROOT/rel to dest (via dest.part); True if complete."""
     part = dest.with_name(dest.name + ".part")
     dest.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(1, 4):
-        if _stop["now"]:
+        if cancel.is_set():
             return False
         t0 = time.time()
         log(f"  downloading {rel} ({fmt_gb(size)}), attempt {attempt}/3 ...")
-        r = subprocess.run(["rclone", "copyto", "--retries", "5", "--low-level-retries", "20",
-                            f"{dmod.DRIVE_ROOT}/{rel}", str(part)],
-                           capture_output=True, text=True)
-        if r.returncode == 0 and part.exists() and part.stat().st_size == size:
+        proc = subprocess.Popen(["rclone", "copyto", "--retries", "5", "--low-level-retries", "20",
+                                 f"{dmod.DRIVE_ROOT}/{rel}", str(part)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+        _register(proc, download=True)
+        try:
+            _, err = proc.communicate()
+        finally:
+            _unregister(proc)
+        if cancel.is_set():
+            part.unlink(missing_ok=True)
+            return False
+        if proc.returncode == 0 and part.exists() and part.stat().st_size == size:
             part.replace(dest)
             dt = max(time.time() - t0, 1e-6)
-            log(f"  downloaded in {fmt_h(dt)} ({size / dt / 1e6:,.0f} MB/s)")
+            log(f"  downloaded {Path(rel).name} in {fmt_h(dt)} ({size / dt / 1e6:,.0f} MB/s)")
             return True
         got = part.stat().st_size if part.exists() else 0
-        log(f"  download failed (rclone exit {r.returncode}, {fmt_gb(got)} of {fmt_gb(size)}): "
-            f"{(r.stderr or '').strip()[-300:]}")
+        log(f"  download failed (rclone exit {proc.returncode}, {fmt_gb(got)} of {fmt_gb(size)}): "
+            f"{(err or '').strip()[-300:]}")
         part.unlink(missing_ok=True)
-        time.sleep(30 * attempt)
+        if cancel.wait(30 * attempt):
+            return False
     return False
 
 
@@ -259,6 +343,56 @@ def drop_pending_uploads(session_id: str, log: Log) -> None:
             f"(verified on Drive)")
 
 
+def remove_outdir(outdir: str | None) -> None:
+    if not outdir:
+        return
+    p = Path(outdir).resolve()
+    if p.parent == dmod.LOCAL_OUTPUTS_DIR.resolve() and p.exists():   # only outputs/<sid>
+        shutil.rmtree(p)
+
+
+def verify_on_drive(name: str, sid: str, outdir: Path, uploads: list, log: Log,
+                    patient: bool = True) -> dict:
+    """Check every output of a tracked video is on Drive with the right size,
+    re-upload what isn't (from the local copy). Returns state updates for the
+    video; 'unreachable' when Drive couldn't even be listed. Never touches
+    shared state (runs in a worker thread).
+    patient: right after tracking, wait once (30 s) if Drive can't be listed;
+    re-checks of older videos give up at once and try again next round."""
+    remote_dir = f"outputs/{sid}"
+    expected = {u["name"]: u["size"] for u in uploads}
+    for attempt in range(1, 4):
+        on_drive = drive_list_files(remote_dir)
+        if on_drive is None:
+            if patient and attempt == 1:
+                log(f"  {name}: Drive not reachable — retrying in 30 s")
+                time.sleep(30)
+                continue
+            log(f"  {name}: Drive not reachable — outputs kept locally in {outdir}, "
+                f"re-checked every {UPLOAD_RETRY_EVERY_S // 60} min")
+            return {"status": "upload_pending", "error": "Drive not reachable",
+                    "unreachable": True}
+        missing = [n for n, sz in expected.items() if on_drive.get(n) != sz]
+        if not missing:
+            break
+        log(f"  {name}: {len(missing)} file(s) missing or wrong size on Drive: {missing} — "
+            f"re-uploading")
+        for n in missing:
+            f = outdir / n
+            if not f.exists():
+                log(f"  {name}: local copy of {n} is gone — the video will be re-tracked")
+                return {"status": "failed", "error": f"output {n} lost before upload",
+                        "count_attempt": True}
+            drive_upload(f, f"{remote_dir}/{n}", log)
+    else:
+        log(f"  {name}: outputs not verified on Drive yet — kept locally in {outdir}, "
+            f"retried later")
+        return {"status": "upload_pending", "error": "outputs not verified on Drive"}
+
+    drop_pending_uploads(sid, log)
+    return {"status": "done", "verified": expected}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # The runner
 # ─────────────────────────────────────────────────────────────────────────────
@@ -277,21 +411,34 @@ class Runner:
         self.log = Log(self.staging / "batch_runner.log")
         self.state = State(self.staging / "state.json")
         self.stop_file = self.staging / "STOP"
+        self.workers_file = self.staging / "WORKERS"
         host = getattr(args, "host_path", None)
         self.host_path = Path(host) if host and Path(host).exists() else None
+        self._workers = 1
+        self._waiting_msg = None
+        try:
+            self.params_sha = config.params_snapshot()[1]
+        except Exception:
+            self.params_sha = ""
 
     # ── sources ───────────────────────────────────────────────────────────────
 
     def refresh_sources(self) -> None:
         a, S = self.args, self.state.sources
         if not a.no_drive_zips:
-            zips = drive_list_zips(a.drive_folder)
+            try:
+                zips = drive_list_zips(a.drive_folder)
+            except Exception as e:
+                known = sum(1 for x in S.values() if x["kind"] == "drive_zip")
+                self.log(f"WARNING: could not list the zips on Drive ({e}) — continuing with the "
+                         f"{known} zip(s) already in state.json; new ones are picked up on a later run")
+                zips = {}
             for rel, size in sorted(zips.items()):
                 key = f"drive:{rel}"
                 if key not in S:
                     S[key] = {"kind": "drive_zip", "ref": rel, "name": Path(rel).name,
                               "size": size, "status": "pending", "added": now_iso()}
-                elif S[key]["size"] != size and S[key]["status"] != "done":
+                elif S[key]["size"] != size and S[key]["status"] not in ("done",):
                     self.log(f"NOTE: {rel} changed size on Drive "
                              f"({S[key]['size']} → {size}); its local copy will be re-downloaded")
                     S[key]["size"] = size
@@ -330,6 +477,13 @@ class Runner:
                 raise SystemExit(f"--only: not found among the sources: {sorted(missing)}")
         if self.args.no_drive_zips:
             keys = [k for k in keys if S[k]["kind"] != "drive_zip"]
+        if self.args.local_zip or self.args.local_videos:
+            # local sources named on this command line, plus Drive zips unless excluded
+            named = {f"localzip:{Path(z).expanduser().resolve()}" for z in self.args.local_zip or []}
+            named |= {f"localdir:{Path(d).expanduser().resolve()}" for d in self.args.local_videos or []}
+            keys = [k for k in keys if S[k]["kind"] == "drive_zip" or k in named]
+        else:
+            keys = [k for k in keys if S[k]["kind"] == "drive_zip"]
         return keys
 
     def _register_videos(self, key: str) -> None:
@@ -344,140 +498,105 @@ class Runner:
             elif v["source"] != key:
                 m["duplicate_of"] = v["source"]
 
-    # ── disk ──────────────────────────────────────────────────────────────────
-
-    def wait_for_disk(self, need: int, what: str) -> bool:
-        """Block until `need` bytes + margin are free (WSL side and, if given,
-        the Windows drive behind WSL's virtual disk). False if told to stop."""
-        margin = self.args.min_free_gb * GB
-        warned = False
-        while True:
-            paths = [self.staging, dmod.LOCAL_ROOT] + ([self.host_path] if self.host_path else [])
-            short = [(p, free_bytes(p)) for p in paths if free_bytes(p) < need + margin]
-            if not short:
-                return True
-            if not warned:
-                self.log(f"WAITING for disk space before {what}: need {fmt_gb(need)} + "
-                         f"{self.args.min_free_gb:g} GB margin; free: "
-                         + ", ".join(f"{p} {fmt_gb(f)}" for p, f in short)
-                         + f". Re-checking every {WAIT_FOR_DISK_S // 60} min "
-                           f"(free space, or touch {self.stop_file} to stop).")
-                warned = True
-            for _ in range(WAIT_FOR_DISK_S // 5):
-                if self.should_stop():
-                    return False
-                time.sleep(5)
-
-    def should_stop(self) -> bool:
-        return _stop["now"] or self.stop_file.exists()
-
-    # ── one source ────────────────────────────────────────────────────────────
-
     def zip_path(self, key: str) -> Path:
         src = self.state.sources[key]
         if src["kind"] == "local_zip":
             return Path(src["ref"])
         return self.zips_dir / src["ref"].replace("/", "__")
 
-    def ensure_zip(self, key: str) -> Path | None:
+    def zip_ready(self, key: str) -> bool:
         src = self.state.sources[key]
-        zp = self.zip_path(key)
-        if src["kind"] == "drive_zip":
-            if not (zp.exists() and zp.stat().st_size == src["size"]):
-                zp.unlink(missing_ok=True)
-                if not self.wait_for_disk(src["size"], f"downloading {src['name']}"):
-                    return None
-                src["status"] = "downloading"; self.state.save()
-                if not drive_download(src["ref"], zp, src["size"], self.log):
-                    src["status"] = "pending"; self.state.save()
-                    return None
-        if "members" not in src:
-            try:
-                with zipfile.ZipFile(zp) as zf:
-                    members = {}
-                    for info in zf.infolist():
-                        if info.is_dir():
-                            continue
-                        name = zip_member_name(info)
-                        if Path(name).suffix.lower() in VIDEO_EXTENSIONS and info.file_size > 0:
-                            members[name] = {"size": info.file_size, "zip_name": info.filename}
-            except zipfile.BadZipFile as e:
-                self.log(f"  {src['name']}: not a readable zip ({e}) — deleting the local copy")
-                if src["kind"] == "drive_zip":
-                    zp.unlink(missing_ok=True)
-                src["status"] = "pending"; self.state.save()
-                return None
-            src["members"] = members
-            self.log(f"  {src['name']}: {len(members)} video(s), "
-                     f"{fmt_gb(sum(m['size'] for m in members.values()))}")
-            self._register_videos(key)
-        src["status"] = "open"; self.state.save()
-        return zp
-
-    def process_source(self, key: str) -> None:
-        S, V = self.state.sources, self.state.videos
-        src = S[key]
-        self.log(f"── {src['name']} ({src['kind']}, {fmt_gb(src.get('size'))}) ──")
-        zp = None
-        if src["kind"] in ("drive_zip", "local_zip"):
-            zp = self.ensure_zip(key)
-            if zp is None:
-                return
-        members = src.get("members", {})
-        order = sorted(members, key=lambda m: Path(m).name)
-        for member in order:
-            if self.should_stop():
-                return
-            name = Path(member).name
-            v = V[name]
-            if v["source"] != key:
-                if V[name]["status"] == "done":
-                    continue
-                self.log(f"  {name}: also in {v['source']} — handled there")
-                continue
-            tries = 0
-            while (self._eligible(v) and not self.should_stop()
-                   and tries <= self.args.max_attempts):
-                self.process_video(key, member, zp)
-                tries += 1
-                if v["status"] in ("upload_pending", "pending"):
-                    break       # Drive trouble or a stop: move on, picked up on a later pass
-        if self.should_stop():
-            return
-        own = [V[Path(m).name] for m in members if V[Path(m).name]["source"] == key]
-        pending = [v for v in own if self._eligible(v) or v["status"] == "running"]
-        if not pending:
-            failed = [v for v in own if v["status"] != "done"]
-            src["status"] = "done_with_failures" if failed else "done"
-            src["finished"] = now_iso()
-            if src["kind"] == "drive_zip" and zp is not None and zp.exists():
-                zp.unlink()
-                self.log(f"  {src['name']}: all videos handled — deleted the downloaded zip")
-            self.state.save()
-
-    def _eligible(self, v: dict) -> bool:
-        if v["status"] in ("pending", "running", "upload_pending"):
+        if src["kind"] == "local_dir":
             return True
-        return v["status"] == "failed" and v["attempts"] < self.args.max_attempts
+        zp = self.zip_path(key)
+        if src["kind"] == "local_zip":
+            return zp.exists()
+        return zp.exists() and zp.stat().st_size == src["size"]
 
-    # ── one video ─────────────────────────────────────────────────────────────
+    def open_zip(self, key: str) -> bool:
+        """Read a ready zip's member list (fast: only its directory)."""
+        src = self.state.sources[key]
+        if "members" in src:
+            return True
+        zp = self.zip_path(key)
+        try:
+            with zipfile.ZipFile(zp) as zf:
+                members = {}
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    name = zip_member_name(info)
+                    if Path(name).suffix.lower() in VIDEO_EXTENSIONS and info.file_size > 0:
+                        members[name] = {"size": info.file_size, "zip_name": info.filename}
+        except zipfile.BadZipFile as e:
+            self.log(f"  {src['name']}: not a readable zip ({e}) — deleting the local copy")
+            if src["kind"] == "drive_zip":
+                zp.unlink(missing_ok=True)
+            return False
+        src["members"] = members
+        src["status"] = "open"
+        self.log(f"  {src['name']}: {len(members)} video(s), "
+                 f"{fmt_gb(sum(m['size'] for m in members.values()))}")
+        self._register_videos(key)
+        self.state.save()
+        return True
 
-    def extract(self, key: str, member: str, zp: Path | None) -> Path | None:
+    def own_videos(self, key: str) -> list[tuple[str, dict]]:
+        src = self.state.sources[key]
+        out = []
+        for member in src.get("members", {}):
+            name = Path(member).name
+            v = self.state.videos.get(name)
+            if v is not None and v["source"] == key:
+                out.append((name, v))
+        return sorted(out)
+
+    def eligible(self, v: dict) -> bool:
+        return (v["status"] == "pending"
+                or (v["status"] == "failed" and v["attempts"] < self.args.max_attempts))
+
+    # ── limits ────────────────────────────────────────────────────────────────
+
+    def target_workers(self) -> int:
+        try:
+            n = int(self.workers_file.read_text().strip())
+        except FileNotFoundError:
+            n = self._workers
+        except ValueError:
+            return self._workers
+        n = max(0, min(MAX_WORKERS, n))
+        if n != self._workers:
+            self.log(f"WORKERS → {n}" + ("  (paused: no new videos start)" if n == 0 else ""))
+            self._workers = n
+        return n
+
+    def disk_ok(self, need: int) -> tuple[bool, str]:
+        margin = self.args.min_free_gb * GB
+        paths = [self.staging, dmod.LOCAL_ROOT] + ([self.host_path] if self.host_path else [])
+        short = [(p, free_bytes(p)) for p in paths if free_bytes(p) < need + margin]
+        if not short:
+            return True, ""
+        return False, (f"need {fmt_gb(need)} + {self.args.min_free_gb:g} GB margin; free: "
+                       + ", ".join(f"{p} {fmt_gb(f)}" for p, f in short))
+
+    def should_stop(self) -> bool:
+        return _stop["now"] or self.stop_file.exists()
+
+    # ── one video (worker thread — returns updates, never touches state) ──────
+
+    def extract(self, key: str, member: str, m: dict) -> Path | None:
         src, name = self.state.sources[key], Path(member).name
-        m = src["members"][member]
         if src["kind"] == "local_dir":
             return Path(m["path"])
         dest = self.video_dir / name
         if dest.exists() and dest.stat().st_size == m["size"]:
             return dest
-        for stale in self.video_dir.iterdir():        # one video on disk at a time
-            if stale.name != name:
-                stale.unlink(missing_ok=True)
         tmp = dest.with_name(dest.name + ".part")
         try:
-            with zipfile.ZipFile(zp) as zf, zf.open(m["zip_name"]) as fin, open(tmp, "wb") as fout:
+            with zipfile.ZipFile(self.zip_path(key)) as zf, zf.open(m["zip_name"]) as fin, \
+                    open(tmp, "wb") as fout:
                 shutil.copyfileobj(fin, fout, 16 << 20)     # CRC is checked at the end
-        except (zipfile.BadZipFile, OSError) as e:
+        except (zipfile.BadZipFile, OSError, KeyError) as e:
             tmp.unlink(missing_ok=True)
             self.log(f"  {name}: extraction failed ({e})")
             return None
@@ -488,52 +607,34 @@ class Runner:
         tmp.replace(dest)
         return dest
 
-    def process_video(self, key: str, member: str, zp: Path | None) -> None:
-        S, V = self.state.sources, self.state.videos
-        src, name = S[key], Path(member).name
-        v = V[name]
-
-        if v["status"] == "upload_pending":
-            self.finish_uploads(name)
-            return
-
-        size = v["size"]
-        if not self.wait_for_disk(int(size * (1 + OUTPUT_FACTOR)) if src["kind"] != "local_dir"
-                                  else int(size * OUTPUT_FACTOR), f"tracking {name}"):
-            return
-        path = self.extract(key, member, zp)
+    def video_job(self, key: str, member: str, m: dict, name: str, attempt: int) -> dict:
+        src_kind = self.state.sources[key]["kind"]
+        path = self.extract(key, member, m)
         if path is None:
-            v["attempts"] += 1
-            v.update(status="failed", error="extraction failed", finished=now_iso())
-            self.state.save()
-            return
+            return {"status": "failed", "error": "extraction failed", "count_attempt": True}
 
-        done_before = [x for x in V.values() if x["status"] == "done"]
-        self.log(f"▶ {name}  ({fmt_gb(size)}, attempt {v['attempts'] + 1}/{self.args.max_attempts}, "
-                 f"{len(done_before)}/{len(V)} done so far)")
         log_path = self.logs_dir / f"{Path(name).stem}.log"
         res_path = self.results_dir / f"{Path(name).stem}.json"
         res_path.unlink(missing_ok=True)
         cmd = [sys.executable, str(SCRIPTS_DIR / "track_and_dump.py"),
-               "--source", str(path), "--result_json", str(res_path)]
+               "--source", str(path), "--result_json", str(res_path), "--runner_logs"]
         if self.args.params:
             cmd += ["--params", self.args.params]
         if self.args.tracker_cmd:                      # tests only: a stand-in tracker
             cmd = self.args.tracker_cmd.split() + cmd[2:]
-        env = dict(os.environ, PYTHONUNBUFFERED="1", TQDM_MININTERVAL="60")
-        v.update(status="running", started=now_iso(), log=str(log_path))
-        v.pop("error", None)
-        self.state.save()
+        env = dict(os.environ, PYTHONUNBUFFERED="1", TQDM_MININTERVAL=str(TQDM_REDRAW_S))
 
         t0 = time.time()
         with open(log_path, "a", encoding="utf-8") as lf:
-            lf.write(f"\n===== {now_iso()} attempt {v['attempts'] + 1}: {' '.join(cmd)}\n")
+            lf.write(f"\n===== {now_iso()} attempt {attempt}: {' '.join(cmd)}\n")
             lf.flush()
             proc = subprocess.Popen(cmd, cwd=str(SCRIPTS_DIR), stdout=lf, stderr=subprocess.STDOUT,
                                     env=env, start_new_session=True)
-            _child["proc"] = proc
-            rc = proc.wait()
-            _child["proc"] = None
+            _register(proc)
+            try:
+                rc = proc.wait()
+            finally:
+                _unregister(proc)
         elapsed = time.time() - t0
 
         res = None
@@ -543,94 +644,175 @@ class Runner:
                             if r.get("video") == path.name), None)
             except Exception:
                 res = None
+        out = {"log": str(log_path), "processing_s": round(elapsed), "rc": rc,
+               "result": res}
 
         if rc == 130 or (res and res.get("status") == "interrupted"):
-            v.update(status="pending", error="interrupted (Ctrl+C) — will be redone")
+            if src_kind != "local_dir":
+                path.unlink(missing_ok=True)
+            remove_outdir((res or {}).get("outdir"))
             self.log(f"  {name}: interrupted after {fmt_h(elapsed)} — will be redone from the start")
-            self.state.save()
-            return
+            out.update(status="pending", error="interrupted — will be redone")
+            return out
 
         if rc in (0, 2) and res and res.get("status") == "ok":
-            v.update(session_id=res["session_id"], frames=res.get("frames"),
-                     processing_s=round(elapsed), uploads=res.get("uploads", []),
-                     outdir=res.get("outdir"), tracked=now_iso())
             fps = (res.get("frames") or 0) / max(res.get("duration_s") or elapsed, 1e-6)
-            self.log(f"  tracked {res.get('frames')} frames in {fmt_h(elapsed)} ({fps:.1f} fps) "
-                     f"→ {res['session_id']}")
-            if src["kind"] != "local_dir":
+            self.log(f"  {name}: tracked {res.get('frames')} frames in {fmt_h(elapsed)} "
+                     f"({fps:.1f} fps) → {res['session_id']}")
+            if src_kind != "local_dir":
                 path.unlink(missing_ok=True)            # tracking done: the video isn't needed
-            v["status"] = "upload_pending"
-            self.state.save()
-            self.finish_uploads(name)
-            return
+            out.update(session_id=res["session_id"], frames=res.get("frames"),
+                       outdir=res.get("outdir"), uploads=res.get("uploads", []),
+                       tracked=now_iso())
+            out.update(verify_on_drive(name, res["session_id"], Path(res["outdir"]),
+                                       res.get("uploads", []), self.log))
+            if out["status"] == "done":
+                if log_path.is_file():
+                    drive_upload(log_path, f"outputs/{res['session_id']}/track_log.txt", self.log)
+                remove_outdir(res.get("outdir"))
+            return out
 
-        v["attempts"] += 1
         why = ("killed by the system (out of memory?)" if rc in (-9, 137)
                else f"exit code {rc}" + (f": {res.get('error')}" if res and res.get("error") else ""))
-        v.update(status="failed", error=why, finished=now_iso())
         self.log(f"  FAILED {name} after {fmt_h(elapsed)} — {why}  (log: {log_path})")
-        if src["kind"] != "local_dir":
+        if src_kind != "local_dir":
             path.unlink(missing_ok=True)
-        outdir = (res or {}).get("outdir")
-        if outdir:
-            self._remove_outdir(outdir)
-        self.state.save()
+        remove_outdir((res or {}).get("outdir"))
+        out.update(status="failed", error=why, count_attempt=True)
+        return out
 
-    def finish_uploads(self, name: str) -> None:
-        """Check every output of a tracked video is on Drive with the right
-        size; re-upload what isn't (from the local copy); then delete the
-        local outputs. Leaves the video 'upload_pending' if Drive can't be
-        reached — retried on the next pass / run."""
+    # ── applying results (main thread) ────────────────────────────────────────
+
+    def apply(self, name: str, out: dict) -> None:
         v = self.state.videos[name]
-        sid, outdir = v["session_id"], Path(v["outdir"])
-        remote_dir = f"outputs/{sid}"
-        expected = {u["name"]: u["size"] for u in v.get("uploads", [])}
-        for attempt in range(1, 4):
-            on_drive = drive_list_files(remote_dir)
-            if on_drive is None:
-                self.log(f"  could not list {remote_dir} on Drive (attempt {attempt}/3)")
-                time.sleep(60 * attempt)
-                continue
-            missing = [n for n, sz in expected.items() if on_drive.get(n) != sz]
-            if not missing:
-                break
-            self.log(f"  {len(missing)} file(s) missing or wrong size on Drive: {missing} — "
-                     f"re-uploading")
-            for n in missing:
-                f = outdir / n
-                if not f.exists():
-                    self.log(f"  local copy of {n} is gone — the video will be re-tracked")
-                    v.update(status="failed", error=f"output {n} lost before upload",
-                             finished=now_iso())
-                    v["attempts"] += 1
-                    self.state.save()
-                    return
-                drive_upload(f, f"{remote_dir}/{n}", self.log)
+        status = out["status"]
+        if out.get("count_attempt"):
+            v["attempts"] += 1
+        for k in ("log", "processing_s", "session_id", "frames", "outdir", "uploads", "tracked"):
+            if k in out:
+                v[k] = out[k]
+        v["status"] = status
+        v["finished"] = now_iso()
+        if status == "done":
+            v.pop("error", None)
+            n = len(out.get("verified", {}))
+            self.log(f"  ✓ {name} verified on Drive ({n} files, "
+                     f"{fmt_gb(sum(out.get('verified', {}).values()))}); local copies removed")
         else:
-            self.log(f"  {name}: outputs not verified on Drive yet — kept locally in {outdir}, "
-                     f"retried on the next pass")
-            v.update(status="upload_pending", error="outputs not verified on Drive")
-            self.state.save()
-            return
-
-        drop_pending_uploads(sid, self.log)
-        log_path = Path(v.get("log", ""))
-        if log_path.is_file():
-            drive_upload(log_path, f"{remote_dir}/track_log.txt", self.log)
-        self._remove_outdir(str(outdir))
-        v.update(status="done", finished=now_iso())
-        v.pop("error", None)
+            v["error"] = out.get("error", "")
         self.state.save()
-        self.log(f"  ✓ {name} verified on Drive ({len(expected)} files, "
-                 f"{fmt_gb(sum(expected.values()))}); local copies removed")
 
-    def _remove_outdir(self, outdir: str) -> None:
-        p = Path(outdir).resolve()
-        base = dmod.LOCAL_OUTPUTS_DIR.resolve()
-        if p.parent == base and p.exists():          # never anything outside outputs/<sid>
-            shutil.rmtree(p)
+        # processing_log.csv: the runner is its only writer while videos run in
+        # parallel (track_and_dump.py --runner_logs), so no rows are lost
+        res = out.get("result") or {}
+        if "rc" in out and status in ("done", "upload_pending", "failed"):
+            dmod.stage_processing_row(
+                res.get("session_id") or v.get("session_id", ""), name,
+                "ok" if status in ("done", "upload_pending") else "error",
+                int(res.get("frames") or 0), float(res.get("duration_s") or out.get("processing_s") or 0),
+                v.get("error", "") if status == "failed" else "", self.params_sha)
+        dmod.flush_processing_log()
+        dmod._flush_upload_log()
 
-    # ── main loop ─────────────────────────────────────────────────────────────
+    def pending_upload_items(self) -> list:
+        return [(n, v["session_id"], v["outdir"], list(v.get("uploads", [])), v.get("log"))
+                for n, v in self.state.videos.items() if v["status"] == "upload_pending"]
+
+    def upload_retry_job(self, items: list) -> list:
+        """Re-check videos waiting for Drive. Worker thread: returns
+        [(name, updates)], stops at the first sign Drive is still down."""
+        if items:
+            self.log(f"Re-checking {len(items)} video(s) waiting for Drive")
+        results = []
+        for name, sid, outdir, uploads, log_file in items:
+            if self.should_stop():
+                break
+            out = verify_on_drive(name, sid, Path(outdir), uploads, self.log, patient=False)
+            if out["status"] == "done":
+                if log_file and Path(log_file).is_file():
+                    drive_upload(Path(log_file), f"outputs/{sid}/track_log.txt", self.log)
+                remove_outdir(outdir)
+            results.append((name, out))
+            if out.get("unreachable"):
+                break
+        return results
+
+    def retry_upload_pending(self) -> None:
+        for name, out in self.upload_retry_job(self.pending_upload_items()):
+            self.apply(name, out)
+
+    def finalize_sources(self, keys: list[str], running: set) -> None:
+        S = self.state.sources
+        for key in keys:
+            src = S[key]
+            if "members" not in src or src["status"] in ("done", "done_with_failures"):
+                continue
+            own = self.own_videos(key)
+            if any(n in running or self.eligible(v) for n, v in own):
+                continue
+            if any(v["status"] == "upload_pending" for _, v in own):
+                new = "awaiting_upload"
+            else:
+                new = ("done_with_failures" if any(v["status"] != "done" for _, v in own)
+                       else "done")
+            zp = self.zip_path(key) if src["kind"] == "drive_zip" else None
+            if new == src["status"] and not (zp and zp.exists()):
+                continue
+            src["status"] = new
+            if new != "awaiting_upload":
+                src["finished"] = now_iso()
+            if zp and zp.exists():
+                zp.unlink()
+                self.log(f"  {src['name']}: all videos tracked — deleted the downloaded zip")
+            self.state.save()
+
+    # ── scheduling (main thread) ──────────────────────────────────────────────
+
+    def next_video(self, keys: list[str], running: set):
+        """First eligible video, in source order, whose zip is on disk."""
+        for key in keys:
+            src = self.state.sources[key]
+            if "members" not in src or not self.zip_ready(key):
+                continue
+            for name, v in self.own_videos(key):
+                if name not in running and self.eligible(v):
+                    member = v["member"]
+                    return key, member, src["members"][member], name
+        return None
+
+    def next_download(self, keys: list[str]):
+        """First Drive zip that has work left (or is unopened) and isn't on disk."""
+        on_disk = sum(1 for k in keys if self.state.sources[k]["kind"] == "drive_zip"
+                      and self.zip_path(k).exists())
+        if on_disk >= MAX_ZIPS_ON_DISK:
+            return None
+        for key in keys:
+            src = self.state.sources[key]
+            if src["kind"] != "drive_zip" or self.zip_ready(key):
+                continue
+            if src.get("retry_after", 0) > time.time():
+                continue
+            if "members" not in src or any(self.eligible(v) for _, v in self.own_videos(key)):
+                return key
+        return None
+
+    def next_download_retry(self, keys: list[str]):
+        """(time, name) of the soonest download that is waiting out a back-off
+        after a failure, or None. While one exists the run doesn't end."""
+        waits = []
+        for key in keys:
+            src = self.state.sources[key]
+            if src["kind"] != "drive_zip" or self.zip_ready(key):
+                continue
+            if src.get("retry_after", 0) > time.time() and (
+                    "members" not in src or any(self.eligible(v) for _, v in self.own_videos(key))):
+                waits.append((src["retry_after"], src["name"]))
+        return min(waits) if waits else None
+
+    def waiting(self, msg: str | None) -> None:
+        if msg and msg != self._waiting_msg:
+            self.log(msg)
+        self._waiting_msg = msg
 
     def run(self) -> int:
         if config.cli().track_and_dump.db_mode != "session":
@@ -638,10 +820,24 @@ class Runner:
                              "(each video its own tracks.db, no shared DB, no reconcile).")
         if self.stop_file.exists():
             raise SystemExit(f"{self.stop_file} exists — delete it to start.")
+        if self.args.workers is not None:
+            self.workers_file.write_text(f"{self.args.workers}\n")
+        elif not self.workers_file.exists():
+            self.workers_file.write_text("1\n")
+        self._workers = -1
         self.refresh_sources()
         for v in self.state.videos.values():         # a crash/reboot mid-video
             if v["status"] == "running":
                 v["status"] = "pending"
+        for src in self.state.sources.values():      # a new run: fresh download retries
+            src.pop("retry_after", None)
+            src.pop("download_failures", None)
+            if src["status"] in ("download_failed", "downloading"):
+                src["status"] = "pending"
+        for f in self.video_dir.iterdir():             # leftovers of an interrupted run
+            f.unlink(missing_ok=True)
+        for f in self.zips_dir.glob("*.part"):
+            f.unlink(missing_ok=True)
         self.state.save()
 
         keys = self.selected_sources()
@@ -649,25 +845,195 @@ class Runner:
                  f"free {fmt_gb(free_bytes(self.staging))}"
                  + (f", host drive {self.host_path} free {fmt_gb(free_bytes(self.host_path))}"
                     if self.host_path else ""))
-        for key in keys:
-            if self.should_stop():
-                break
-            if self.state.sources[key]["status"] in ("done", "done_with_failures") and \
-                    not any(self._eligible(v) for v in self.state.videos.values()
-                            if v["source"] == key):
-                continue
-            self.process_source(key)
+        self.retry_upload_pending()
 
-        # Videos tracked earlier whose outputs couldn't be verified on Drive yet
-        for name, v in list(self.state.videos.items()):
-            if v["status"] == "upload_pending" and not self.should_stop():
-                self.log(f"Retrying the Drive check for {name}")
-                self.finish_uploads(name)
+        pool = cf.ThreadPoolExecutor(max_workers=MAX_WORKERS + 1)
+        running: dict = {}            # future -> video name
+        sizes: dict = {}              # video name -> size (disk reservation)
+        download = None               # (future, key)
+        cancel_dl = threading.Event()
+        last_upload_retry = time.time()
+        last_progress = time.time()
+        upload_retry = None           # future of a background re-check of upload_pending videos
+        try:
+            while True:
+                # 1. collect finished work
+                for fut in [f for f in running if f.done()]:
+                    name = running.pop(fut)
+                    sizes.pop(name, None)
+                    try:
+                        out = fut.result()
+                    except Exception as e:                 # a bug in the job itself
+                        out = {"status": "failed", "error": f"runner error: {e}",
+                               "count_attempt": True}
+                        self.log(f"  {name}: runner error {e!r}")
+                    self.apply(name, out)
+                if upload_retry is not None and upload_retry.done():
+                    try:
+                        for name, out in upload_retry.result():
+                            self.apply(name, out)
+                    except Exception as e:
+                        self.log(f"  upload re-check error: {e!r}")
+                    upload_retry = None
+                if download and download[0].done():
+                    fut, key = download
+                    download = None
+                    ok = False
+                    try:
+                        ok = fut.result()
+                    except Exception as e:
+                        self.log(f"  download error: {e!r}")
+                    src = self.state.sources[key]
+                    if ok and self.open_zip(key):
+                        src.pop("download_failures", None)
+                        src.pop("retry_after", None)
+                    elif not cancel_dl.is_set():
+                        # Never give up: back off (15 min, 30 min, ... ≤ 1 h) and keep
+                        # tracking whatever is already on disk in the meantime.
+                        n = src.get("download_failures", 0) + 1
+                        delay = min(DOWNLOAD_BACKOFF_S * 2 ** (n - 1), DOWNLOAD_BACKOFF_MAX_S)
+                        src.update(download_failures=n, retry_after=time.time() + delay,
+                                   status="pending")
+                        self.log(f"  {src['name']}: download failed ({n} time(s)) — next try at "
+                                 f"{datetime.fromtimestamp(src['retry_after']):%H:%M}")
+                    else:
+                        src["status"] = "pending"
+                    self.state.save()
 
+                dl_key = download[1] if download else None
+                for key in keys:
+                    src = self.state.sources[key]
+                    if "members" not in src and key != dl_key and self.zip_ready(key):
+                        if not self.open_zip(key) and src["kind"] == "local_zip":
+                            src["status"] = "unreadable"
+                            src["members"] = {}
+                            self.state.save()
+
+                self.finalize_sources(keys, set(running.values()))
+
+                # 2. stopping
+                if self.should_stop():
+                    if not cancel_dl.is_set():
+                        cancel_dl.set()
+                        _cancel_downloads()
+                    if not running and download is None and upload_retry is None:
+                        break
+                    self.waiting("Stopping: waiting for the running video(s) to finish"
+                                 if not _stop["now"] else "Stopping: waiting for the trackers to exit")
+                    time.sleep(2)
+                    continue
+
+                # 3. start videos while slots are free
+                target = self.target_workers()
+                reserved = int(sum(sizes.values()) * OUTPUT_FACTOR)
+                while len(running) < target:
+                    nxt = self.next_video(keys, set(running.values()))
+                    if nxt is None:
+                        break
+                    key, member, m, name = nxt
+                    src_kind = self.state.sources[key]["kind"]
+                    need = (int(m["size"] * (1 + OUTPUT_FACTOR)) if src_kind != "local_dir"
+                            else int(m["size"] * OUTPUT_FACTOR)) + reserved
+                    ok, why = self.disk_ok(need)
+                    if not ok:
+                        self.waiting(f"WAITING for disk space before tracking {name}: {why}")
+                        break
+                    v = self.state.videos[name]
+                    attempt = v["attempts"] + 1
+                    v.update(status="running", started=now_iso())
+                    self.state.save()
+                    done = sum(x["status"] == "done" for x in self.state.videos.values())
+                    self.log(f"▶ {name}  ({fmt_gb(m['size'])}, attempt {attempt}/"
+                             f"{self.args.max_attempts}, {done}/{len(self.state.videos)} done, "
+                             f"{len(running) + 1}/{target} worker(s) busy)")
+                    fut = pool.submit(self.video_job, key, member, m, name, attempt)
+                    running[fut] = name
+                    sizes[name] = m["size"]
+                    reserved = int(sum(sizes.values()) * OUTPUT_FACTOR)
+                    self._waiting_msg = None
+
+                # 4. download the next zip (also while the current zip's last videos run)
+                if download is None and not cancel_dl.is_set() \
+                        and self.next_video(keys, set(running.values())) is None:
+                    key = self.next_download(keys)
+                    if key is not None:
+                        size = self.state.sources[key]["size"]
+                        ok, why = self.disk_ok(size + reserved)
+                        if ok:
+                            self.state.sources[key]["status"] = "downloading"
+                            self.state.save()
+                            download = (pool.submit(drive_download, self.state.sources[key]["ref"],
+                                                    self.zip_path(key), size, self.log, cancel_dl),
+                                        key)
+                        else:
+                            self.waiting(f"WAITING for disk space before downloading "
+                                         f"{self.state.sources[key]['name']}: {why}")
+
+                # 5. progress of the running videos (console only, not the run log)
+                every = self.args.progress_every
+                if every > 0 and running and time.time() - last_progress >= every:
+                    last_progress = time.time()
+                    stamp = f"{datetime.now():%H:%M:%S}"
+                    for name in sorted(running.values()):
+                        prog = tracker_progress(self.logs_dir / f"{Path(name).stem}.log")
+                        print(f"{stamp} [progress] {name}: {prog or '…'}", flush=True)
+
+                # 6. videos whose outputs couldn't be verified on Drive yet: re-check
+                #    every UPLOAD_RETRY_EVERY_S (also frees the disk their outputs hold)
+                if upload_retry is None and time.time() - last_upload_retry >= UPLOAD_RETRY_EVERY_S:
+                    items = self.pending_upload_items()
+                    last_upload_retry = time.time()
+                    if items:
+                        upload_retry = pool.submit(self.upload_retry_job, items)
+
+                # 7. finished? paused? waiting for Drive?
+                if not running and download is None and upload_retry is None:
+                    if self.next_video(keys, set()) is None and self.next_download(keys) is None:
+                        retry = self.next_download_retry(keys)
+                        if retry is None:
+                            break
+                        self.waiting(f"Waiting for Drive: next download try of {retry[1]} at "
+                                     f"{datetime.fromtimestamp(retry[0]):%H:%M}")
+                    if target == 0:
+                        self.waiting(f"Paused (WORKERS=0) — waiting; "
+                                     f"echo 2 > {self.workers_file} to continue")
+
+                waitables = (list(running) + ([download[0]] if download else [])
+                             + ([upload_retry] if upload_retry is not None else []))
+                if waitables:
+                    cf.wait(waitables, timeout=min(POLL_S, max(every, 1)) if every > 0 else POLL_S,
+                            return_when=cf.FIRST_COMPLETED)
+                else:
+                    time.sleep(POLL_S if not _stop["now"] else 1)
+        finally:
+            pool.shutdown(wait=True)
+
+        # Everything is tracked; outputs still waiting for Drive are retried for
+        # up to --upload-wait-hours before this run gives up (the next run
+        # retries them again — their local copies are kept until verified).
+        if not self.should_stop():
+            t_end = time.time() + self.args.upload_wait_hours * 3600
+            while not self.should_stop():
+                self.retry_upload_pending()
+                pend = [n for n, v in self.state.videos.items() if v["status"] == "upload_pending"]
+                if not pend or time.time() > t_end:
+                    if pend:
+                        self.log(f"{len(pend)} video(s) still not verified on Drive after "
+                                 f"{self.args.upload_wait_hours:g} h — run again later to retry")
+                    break
+                self.waiting(f"All tracked; {len(pend)} video(s) waiting for Drive — retrying "
+                             f"every {UPLOAD_RETRY_EVERY_S // 60} min")
+                for _ in range(max(1, UPLOAD_RETRY_EVERY_S // 5)):
+                    if self.should_stop():
+                        break
+                    time.sleep(5)
+            self.finalize_sources(keys, set())
         if self.stop_file.exists():
             self.log(f"Stopped by {self.stop_file} — delete it, then run the same command to continue.")
         elif _stop["now"]:
             self.log("Stopped by Ctrl+C — run the same command to continue.")
+        else:
+            self.log("Run finished.")
         self.print_status()
         return 130 if _stop["now"] else 0
 
@@ -683,24 +1049,38 @@ class Runner:
         done_s = sum(v.get("processing_s", 0) for v in done)
         frames = sum(v.get("frames") or 0 for v in done)
         unknown_zip_bytes = sum(s.get("size", 0) for s in S.values()
-                                if "members" not in s and s["status"] == "pending")
+                                if "members" not in s and s["status"] != "done")
         left_bytes = sum(v["size"] for v in V.values() if v["status"] != "done") + unknown_zip_bytes
+        try:
+            workers = self.workers_file.read_text().strip()
+        except FileNotFoundError:
+            workers = "1 (default)"
         print()
-        print("─" * 72)
+        print("─" * 76)
         print(f"  Sources: {len(S)}   Videos known: {len(V)}  "
-              + "  ".join(f"{k}={n}" for k, n in sorted(by.items())))
+              + "  ".join(f"{k}={n}" for k, n in sorted(by.items()))
+              + f"   WORKERS={workers}")
         for k in sorted(S, key=lambda k: S[k]["name"]):
             s = S[k]
             vs = [v for v in V.values() if v["source"] == k]
             nd = sum(v["status"] == "done" for v in vs)
             members = f"{nd}/{len(vs)} videos done" if "members" in s else "not opened yet"
             print(f"    {s['name']:<28} {s['status']:<19} {fmt_gb(s.get('size')):>10}  {members}")
+        running = [(n, v) for n, v in V.items() if v["status"] == "running"]
+        for n, v in running:
+            prog = tracker_progress(self.logs_dir / f"{Path(n).stem}.log")
+            print(f"  ▶ running: {n}  (since {v.get('started', '?')})\n"
+                  f"      {prog or '…'}")
         print(f"  Done: {len(done)} videos, {frames / 25 / 3600:,.1f} h of video "
-              f"(at 25 fps) in {fmt_h(done_s)} of processing")
+              f"(at 25 fps), {fmt_h(done_s)} of tracking time")
         if done_bytes and done_s:
-            rate = done_s / done_bytes
-            print(f"  Remaining: {fmt_gb(left_bytes)} of video → ~{fmt_h(left_bytes * rate)} "
-                  f"at the speed so far")
+            per_byte = done_s / done_bytes             # per worker
+            try:
+                w = max(1, int(workers.split()[0]))
+            except ValueError:
+                w = 1
+            print(f"  Remaining: {fmt_gb(left_bytes)} of video → ~{fmt_h(left_bytes * per_byte / w)} "
+                  f"with {w} worker(s) at the speed so far")
         bad = [(n, v) for n, v in V.items() if v["status"] in ("failed", "upload_pending")]
         if bad:
             print("  Needs attention:")
@@ -713,7 +1093,7 @@ class Runner:
                  if self.host_path else ""))
         if self.stop_file.exists():
             print(f"  STOP file present: {self.stop_file}")
-        print("─" * 72)
+        print("─" * 76)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -723,21 +1103,23 @@ class Runner:
 def _handle_sigint(sig, frame):
     if not _stop["now"]:
         _stop["now"] = True
-        print("\n[batch] Ctrl+C — stopping the current video (it will be redone) and saving state...",
-              flush=True)
-    proc = _child.get("proc")
-    if proc is not None and proc.poll() is None:
-        try:
-            proc.send_signal(signal.SIGINT)        # its own session: forward explicitly
-        except Exception:
-            pass
+        print("\n[batch] Ctrl+C — stopping the running video(s) (they will be redone) and "
+              "saving state...", flush=True)
+    with _procs_lock:
+        procs = list(_procs)
+    for proc in procs:                     # children run in their own sessions: forward
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signal.SIGINT)
+            except Exception:
+                pass
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--staging", default="~/thesis_workspace/batch",
-                    help="working folder: downloaded zip, extracted video, state.json, logs "
+                    help="working folder: downloaded zips, extracted videos, state.json, logs "
                          "(default ~/thesis_workspace/batch)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("run", "plan"):
@@ -755,6 +1137,10 @@ def main() -> None:
                        help="process only these sources (zip file name, e.g. 20260723.zip, "
                             "or folder path); repeatable")
         if name == "run":
+            p.add_argument("--workers", type=int, default=None,
+                           help=f"videos tracked at the same time (0-{MAX_WORKERS}); written to "
+                                f"<staging>/WORKERS, which can be changed while it runs. "
+                                f"Default: keep the file's value, or 1")
             p.add_argument("--params", default=None, help="passed to track_and_dump.py")
             p.add_argument("--max-attempts", type=int, default=2,
                            help="tries per video before it is left as failed (default 2)")
@@ -763,6 +1149,12 @@ def main() -> None:
             p.add_argument("--host-path", default="/mnt/d",
                            help="Windows drive holding WSL's virtual disk; its free space is "
                                 "checked too (default /mnt/d; ignored if absent)")
+            p.add_argument("--upload-wait-hours", type=float, default=12.0,
+                           help="once everything is tracked, keep retrying outputs that are "
+                                "not on Drive yet for this long (default 12)")
+            p.add_argument("--progress-every", type=int, default=60, metavar="SECONDS",
+                           help="print each running video's progress this often "
+                                "(default 60; 0 = off)")
             p.add_argument("--tracker-cmd", default=None, help=argparse.SUPPRESS)
     sub.add_parser("status")
     p = sub.add_parser("retry")
@@ -793,7 +1185,7 @@ def main() -> None:
             V[n].pop("error", None)
             src = runner.state.sources.get(V[n]["source"])
             if src and src["status"] in ("done", "done_with_failures"):
-                src["status"] = "pending"
+                src["status"] = "open"
         runner.state.save()
         print(f"[batch] {len(names)} video(s) set back to pending: {names}")
         return
