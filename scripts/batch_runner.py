@@ -432,8 +432,27 @@ class Runner:
                 known = sum(1 for x in S.values() if x["kind"] == "drive_zip")
                 self.log(f"WARNING: could not list the zips on Drive ({e}) — continuing with the "
                          f"{known} zip(s) already in state.json; new ones are picked up on a later run")
-                zips = {}
-            for rel, size in sorted(zips.items()):
+                zips = None
+            # Zips removed from Drive since an earlier run: set aside as 'gone'
+            # (never downloaded or tracked; a zip that reappears comes back).
+            # Only when the listing worked — offline, nothing is marked gone.
+            if zips is not None:
+                listed = {f"drive:{rel}" for rel in zips}
+                for key, src in S.items():
+                    if src["kind"] != "drive_zip":
+                        continue
+                    if key not in listed and src["status"] != "gone":
+                        src["status_before_gone"] = src["status"]
+                        src["status"] = "gone"
+                        zp = self.zip_path(key)
+                        for f in (zp, zp.with_name(zp.name + ".part")):
+                            f.unlink(missing_ok=True)
+                        self.log(f"NOTE: {src['ref']} is no longer on Drive — skipped "
+                                 f"(its {len(self.own_videos(key))} known video(s) won't be tracked)")
+                    elif key in listed and src["status"] == "gone":
+                        src["status"] = src.pop("status_before_gone", "pending")
+                        self.log(f"NOTE: {src['ref']} is back on Drive — included again")
+            for rel, size in sorted((zips or {}).items()):
                 key = f"drive:{rel}"
                 if key not in S:
                     S[key] = {"kind": "drive_zip", "ref": rel, "name": Path(rel).name,
@@ -477,6 +496,7 @@ class Runner:
                 raise SystemExit(f"--only: not found among the sources: {sorted(missing)}")
         if self.args.no_drive_zips:
             keys = [k for k in keys if S[k]["kind"] != "drive_zip"]
+        keys = [k for k in keys if S[k]["status"] != "gone"]
         if self.args.local_zip or self.args.local_videos:
             # local sources named on this command line, plus Drive zips unless excluded
             named = {f"localzip:{Path(z).expanduser().resolve()}" for z in self.args.local_zip or []}
