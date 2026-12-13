@@ -1,0 +1,2 @@
+d686937d27ea34f0d46cf07fce9f3517a4be3853a0daa35f189b5c122b213a1f  /home/anton/thesis_workspace/vcf-ctp/models/cow_seg/run14/weights/best.pt
+270b3a8eb2fd289ac7b7c29606e2226cbd6f3396854adf2e52e2a261de191943  /home/anton/thesis_workspace/vcf-ctp/models/embedder/embedder_proj_v1.npz
