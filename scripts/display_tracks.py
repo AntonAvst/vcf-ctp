@@ -40,6 +40,7 @@ from track_and_dump import parse_filename, make_session_id
 import config
 import identity_record
 import batch_videos
+import identity_labels
 try:
     import cross_camera
 except Exception as _e:
@@ -79,6 +80,35 @@ class _State:
         self.show_direction = True
         self.show_mask      = True
         self.show_zones     = True
+        # hand labeling
+        self.selected_tid = None    # track picked in the browser (highlighted)
+        self._seek = None           # (frame_index, temp_id) requested by the browser
+        self.redraw = False         # re-draw the paused frame (selection / label changed)
+
+    def select(self, tid):
+        with self._lock:
+            self.selected_tid = tid
+            self.redraw = True
+
+    def request_seek(self, frame_index, tid=None):
+        with self._lock:
+            self._seek = (int(frame_index), tid)
+            self.selected_tid = tid
+            self.paused = True
+
+    def take_seek(self):
+        with self._lock:
+            s, self._seek = self._seek, None
+            return s
+
+    def take_redraw(self):
+        with self._lock:
+            r, self.redraw = self.redraw, False
+            return r
+
+    def pause(self):
+        with self._lock:
+            self.paused = True
 
     def toggle_pause(self):
         with self._lock:
@@ -115,6 +145,7 @@ class _State:
                         show_direction=self.show_direction,
                         show_mask=self.show_mask,
                         show_zones=self.show_zones,
+                        selected_tid=self.selected_tid,
                         current_dt=self.current_dt.isoformat()
                         if self.current_dt else None)
 
@@ -123,6 +154,14 @@ STATE = _State()
 # Latest annotated JPEG (video thread writes, MJPEG generator reads)
 _latest_jpeg      = None
 _latest_jpeg_lock = threading.Lock()
+
+# Hand labeling: what is on screen now (video thread writes, Flask reads)
+_shown = {"frame_index": None, "dets": [], "W": None, "H": None, "fps": 25.0}
+_shown_lock = threading.Lock()
+LABELS = None          # identity_labels.SessionLabels (set in main)
+HAND_LABELS = {}       # temp_id → cow_id, mirrors LABELS.current()
+TRACK_INFO = {}        # temp_id → (first frame, last frame, rows)
+SESSION_START = None   # datetime of frame 0
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -334,15 +373,40 @@ def draw_pose(img, kps_xyv, color, kps_conf=None, kp_radius=3, sk_thickness=2,
 # ═══════════════════════════════════════════════════════════════════════════════
 # SQLite track stream  (unchanged)
 # ═══════════════════════════════════════════════════════════════════════════════
+def load_kps_index(session_id, kps_parquet_path):
+    """All of a session's keypoints, indexed by (frame_index, temp_id); None if none."""
+    import pandas as pd
+    kps_dir = Path(kps_parquet_path).parent
+    part_files = sorted(kps_dir.glob("kps_part*.parquet"))
+    if not part_files and Path(kps_parquet_path).exists():
+        part_files = [Path(kps_parquet_path)]
+    if not part_files:
+        log(f"WARNING: no kps parquet files found in {kps_dir}")
+        return None
+    kps_df = pd.concat([pd.read_parquet(str(p), columns=["session_id", "frame_index",
+                                                         "temp_id", "kps", "kps_kconf"])
+                        for p in part_files], ignore_index=True)
+    kps_df = kps_df[kps_df["session_id"] == session_id].copy()
+    kps_df["frame_index"] = kps_df["frame_index"].astype(int)
+    kps_df["temp_id"] = kps_df["temp_id"].astype(int)
+    kps_df = kps_df.set_index(["frame_index", "temp_id"])
+    log(f"kps parquet loaded: {len(part_files)} part(s), {len(kps_df)} rows for session")
+    return kps_df
+
+
 def stream_sqlite(db_path, session_id, start_frame=0, want_pose=False, kps_parquet_path="",
-                  want_masks=False, masks_parquet_path=""):
+                  want_masks=False, masks_parquet_path="", preloaded_kps=False):
+    """preloaded_kps: a load_kps_index() result to reuse (None = there are none);
+    False = load them here."""
     import pandas as pd
     from datetime import datetime as _dt
 
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     kps_df = None
-    if want_pose and kps_parquet_path:
+    if want_pose and preloaded_kps is not False:
+        kps_df = preloaded_kps
+    elif want_pose and kps_parquet_path:
         kps_dir  = Path(kps_parquet_path).parent
         kps_stem = Path(kps_parquet_path).name  # e.g. "kps.parquet" (ignored if parts exist)
         # Collect all part files (kps_part000.parquet, …) or fall back to the exact path
@@ -642,6 +706,23 @@ button.active { background:#a6e3a1; color:#1e1e2e; }
 #sessId  { flex:1; min-width:0; background:#313244; color:#cdd6f4; border:1px solid #45475a;
            border-radius:4px; padding:6px 8px; font-family:monospace; font-size:12px; }
 #copyBtn { padding:6px 14px; }
+#vid img { cursor:crosshair; }
+#labelBox { background:#181825; border:1px solid #45475a; border-radius:6px; padding:8px 10px;
+            margin-bottom:8px; max-height:46vh; overflow:auto; font-size:13px; flex-shrink:0; }
+#labelBox .lbTitle { font-weight:bold; color:#f9e2af; margin-bottom:6px; display:flex; gap:10px; }
+#lbCount, #lbSync { font-weight:normal; font-size:12px; color:#6c7086; }
+#lbSync.warn { color:#fab387; }
+#lbSel { margin-bottom:6px; }
+#lbForm { display:flex; gap:6px; align-items:center; margin-bottom:6px; flex-wrap:wrap; }
+#cowInput { background:#313244; color:#cdd6f4; border:1px solid #45475a; border-radius:4px;
+            padding:6px 8px; font-size:14px; width:120px; }
+#cowInput:focus { outline:1px solid #f9e2af; }
+#lbMsg { font-size:12px; color:#a6e3a1; }
+#lbMsg.err { color:#f38ba8; }
+#labelBox summary { cursor:pointer; color:#89b4fa; margin:4px 0; }
+.lbRow { display:flex; gap:8px; align-items:center; padding:2px 0; font-family:monospace; font-size:12px; }
+.lbRow button { padding:2px 10px; font-size:12px; }
+.lbRow.sel { color:#f9e2af; }
 </style>
 </head>
 <body>
@@ -661,6 +742,19 @@ button.active { background:#a6e3a1; color:#1e1e2e; }
       <select id="animalSel" onchange="selectAnimal(this.value)">
         <option value="">Loading…</option>
       </select>
+    </div>
+    <div id="labelBox" style="display:none">
+      <div class="lbTitle">Label tracks <span id="lbCount"></span><span id="lbSync"></span></div>
+      <div id="lbSel">Click a cow in the video to select its track (playback pauses).</div>
+      <div id="lbForm" style="display:none">
+        <input id="cowInput" list="cowList" placeholder="cow id" inputmode="numeric" autocomplete="off">
+        <datalist id="cowList"></datalist>
+        <button onclick="saveLabel()">✔ Save</button>
+        <button onclick="clearLabel()">✖ Remove label</button>
+        <span id="lbMsg"></span>
+      </div>
+      <details open><summary>Longest unlabelled tracks</summary><div id="lbLong"></div></details>
+      <details><summary>Labelled in this session</summary><div id="lbDone"></div></details>
     </div>
     <div id="sensorImg">
       <img id="simg" src="" alt="select an animal" style="display:none">
@@ -704,6 +798,79 @@ function copySession(){
     done(ok);
   }
 }
+
+// ── hand labeling ────────────────────────────────────────────────────────────
+let frameW = null, frameH = null, selTid = null;
+fetch('/api/session').then(r=>r.json()).then(s=>{
+  frameW = s.W; frameH = s.H;
+  if (s.labeling) { document.getElementById('labelBox').style.display = 'block'; refreshLabels(); }
+});
+function post(url, body){
+  return fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}).then(r=>r.json());
+}
+document.getElementById('vstream').addEventListener('click', e=>{
+  const img = e.target, r = img.getBoundingClientRect();
+  if (!frameW) { fetch('/api/session').then(r=>r.json()).then(s=>{frameW=s.W; frameH=s.H;}); return; }
+  const bw = img.clientLeft || 0;            // border width
+  const x = (e.clientX - r.left - bw) * frameW / img.clientWidth;
+  const y = (e.clientY - r.top  - bw) * frameH / img.clientHeight;
+  post('/api/pick', {x, y}).then(res=>{
+    if (!res.ok) { showSelected(null); msg(res.why, true); return; }
+    showSelected(res.track); msg('');
+    const inp = document.getElementById('cowInput'); inp.focus(); inp.select();
+  });
+});
+function msg(t, err){ const m = document.getElementById('lbMsg'); m.textContent = t || ''; m.className = err ? 'err' : ''; }
+function trackLine(t){
+  return `t${t.temp_id} · starts ${t.start} · ${t.duration} · ${t.rows.toLocaleString()} rows`;
+}
+function showSelected(t){
+  const sel = document.getElementById('lbSel'), form = document.getElementById('lbForm');
+  const inp = document.getElementById('cowInput');
+  if (!t) { selTid = null; sel.textContent = 'Click a cow in the video to select its track (playback pauses).'; form.style.display='none'; return; }
+  if (t.temp_id !== selTid) { inp.value = t.cow_id != null ? t.cow_id : ''; }
+  selTid = t.temp_id;
+  sel.innerHTML = `<b>Selected:</b> ${t.rows !== undefined ? trackLine(t) : 't'+t.temp_id}` +
+                  (t.cow_id != null ? ` — <b style="color:#a6e3a1">cow ${t.cow_id}</b>` : ' — not labelled');
+  form.style.display = 'flex';
+}
+function saveLabel(){
+  if (selTid === null) return;
+  const v = document.getElementById('cowInput').value.trim();
+  if (!/^\d+$/.test(v)) { msg('cow id must be a number', true); return; }
+  post('/api/label', {temp_id: selTid, cow_id: v}).then(res=>{
+    if (!res.ok) { msg(res.why, true); return; }
+    msg(`saved: t${selTid} → cow ${v}`); showSelected(res.track); refreshLabels();
+  });
+}
+function clearLabel(){
+  if (selTid === null) return;
+  post('/api/label', {temp_id: selTid, clear: true}).then(res=>{
+    if (!res.ok) { msg(res.why, true); return; }
+    document.getElementById('cowInput').value = '';
+    msg(`label removed from t${selTid}`); showSelected(res.track); refreshLabels();
+  });
+}
+document.getElementById('cowInput').addEventListener('keydown', e=>{ if (e.key === 'Enter') saveLabel(); });
+function seekTrack(tid){
+  post('/api/seek', {temp_id: tid}).then(res=>{ if (res.ok) { showSelected(res.track); msg('jumped to the start of t'+tid); } });
+}
+function refreshLabels(){
+  fetch('/api/labels').then(r=>r.json()).then(d=>{
+    if (!d.available) return;
+    document.getElementById('lbCount').textContent = `${d.n_tracks} tracks · ${d.n_cows} cows labelled`;
+    const sync = document.getElementById('lbSync');
+    sync.textContent = d.unpushed ? '⚠ not on Drive yet' + (d.push_error ? ' ('+d.push_error+')' : '') : '✓ on Drive';
+    sync.className = d.unpushed ? 'warn' : '';
+    const dl = document.getElementById('cowList'); dl.innerHTML = '';
+    d.known_cows.forEach(c=>{ const o=document.createElement('option'); o.value=c; dl.appendChild(o); });
+    const row = t => `<div class="lbRow${t.temp_id===selTid?' sel':''}"><button onclick="seekTrack(${t.temp_id})">Go</button>${trackLine(t)}${t.cow_id!=null?' → cow '+t.cow_id:''}</div>`;
+    document.getElementById('lbLong').innerHTML = d.longest_unlabelled.map(row).join('') || '<i>none</i>';
+    document.getElementById('lbDone').innerHTML = d.labelled.filter(t=>t.rows!==undefined).map(row).join('') || '<i>none yet</i>';
+    if (d.selected && d.selected.temp_id === selTid) showSelected(d.selected);
+  }).catch(()=>{});
+}
+setInterval(refreshLabels, 3000);
 
 // ── populate animal dropdown ─────────────────────────────────────────────────
 fetch('/api/animals').then(r=>r.json()).then(aids=>{
@@ -792,7 +959,107 @@ def video():
 
 @app.route("/api/session")
 def api_session():
-    return jsonify({"session_id": SESSION_ID})
+    with _shown_lock:
+        W, H = _shown["W"], _shown["H"]
+    return jsonify({"session_id": SESSION_ID, "W": W, "H": H,
+                    "labeling": LABELS is not None})
+
+
+# ── hand labeling ────────────────────────────────────────────────────────────
+def _fmt_dur(s):
+    s = int(round(s))
+    return f"{s // 3600}h {s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m {s % 60:02d}s"
+
+
+def _track_info(tid):
+    if tid is None or int(tid) not in TRACK_INFO:
+        return None
+    f0, f1, n = TRACK_INFO[int(tid)]
+    with _shown_lock:
+        fps = _shown["fps"] or 25.0
+    start = (SESSION_START + timedelta(seconds=f0 / fps)).strftime("%H:%M:%S") \
+        if SESSION_START else f"frame {f0}"
+    cow = HAND_LABELS.get(int(tid))
+    return {"temp_id": int(tid), "first_frame": f0, "last_frame": f1, "rows": n,
+            "start": start, "duration_s": (f1 - f0) / fps, "duration": _fmt_dur((f1 - f0) / fps),
+            "cow_id": cow}
+
+
+@app.route("/api/pick", methods=["POST"])
+def api_pick():
+    """A click on the video, in frame pixels → the track under it (smallest box
+    containing the point, else the nearest box centre within 40 px)."""
+    x, y = float(request.json.get("x", -1)), float(request.json.get("y", -1))
+    with _shown_lock:
+        dets = list(_shown["dets"])
+    inside = [d for d in dets if d["x1"] <= x <= d["x2"] and d["y1"] <= y <= d["y2"]]
+    if inside:
+        d = min(inside, key=lambda d: (d["x2"] - d["x1"]) * (d["y2"] - d["y1"]))
+    else:
+        near = [(((d["x1"] + d["x2"]) / 2 - x) ** 2 + ((d["y1"] + d["y2"]) / 2 - y) ** 2, d)
+                for d in dets]
+        near = [(dist, d) for dist, d in near if dist <= 40 ** 2]
+        d = min(near, key=lambda t: t[0])[1] if near else None
+    STATE.pause()
+    if d is None:
+        STATE.select(None)
+        return jsonify({"ok": False, "why": "no track there"})
+    tid = int(d["temp_id"])
+    STATE.select(tid)
+    return jsonify({"ok": True, "track": _track_info(tid) or {"temp_id": tid}})
+
+
+@app.route("/api/label", methods=["POST"])
+def api_label():
+    if LABELS is None:
+        return jsonify({"ok": False, "why": "labeling not available for this session"})
+    body = request.json or {}
+    try:
+        tid = int(body["temp_id"])
+    except (KeyError, TypeError, ValueError):
+        return jsonify({"ok": False, "why": "no track selected"})
+    with _shown_lock:
+        fi = _shown["frame_index"]
+    if body.get("clear"):
+        LABELS.clear(tid, frame_index=fi)
+        HAND_LABELS.pop(tid, None)
+    else:
+        raw = str(body.get("cow_id", "")).strip()
+        if not raw.isdigit():
+            return jsonify({"ok": False, "why": "cow id must be a number"})
+        LABELS.set(tid, int(raw), frame_index=fi, note=str(body.get("note", ""))[:200])
+        HAND_LABELS[tid] = int(raw)
+    STATE.select(tid)
+    LABELS.push_async()
+    return jsonify({"ok": True, "track": _track_info(tid)})
+
+
+@app.route("/api/labels")
+def api_labels():
+    labelled = sorted(HAND_LABELS.items())
+    unlabelled = sorted((t for t in TRACK_INFO if t not in HAND_LABELS),
+                        key=lambda t: TRACK_INFO[t][1] - TRACK_INFO[t][0], reverse=True)[:25]
+    sel = STATE.snapshot()["selected_tid"]
+    return jsonify({
+        "available": LABELS is not None,
+        "n_tracks": len(labelled), "n_cows": len({c for _, c in labelled}),
+        "labelled": [_track_info(t) or {"temp_id": t, "cow_id": c} for t, c in labelled],
+        "longest_unlabelled": [_track_info(t) for t in unlabelled],
+        "selected": _track_info(sel) if sel is not None else None,
+        "unpushed": bool(LABELS and LABELS.unpushed),
+        "push_error": LABELS.last_push_error if LABELS else None,
+        "known_cows": sorted(set(SENSOR_AIDS) | {c for _, c in labelled}),
+    })
+
+
+@app.route("/api/seek", methods=["POST"])
+def api_seek():
+    tid = request.json.get("temp_id")
+    info = _track_info(tid)
+    if info is None:
+        return jsonify({"ok": False, "why": "unknown track"})
+    STATE.request_seek(info["first_frame"], int(tid))
+    return jsonify({"ok": True, "track": info})
 
 @app.route("/api/animals")
 def api_animals():
@@ -893,12 +1160,20 @@ def _video_loop(args, assignment, scores_df, session_start_dt, vision_index=None
         else:
             log("Zones: could not determine this session's camera_id — zones toggle will be a no-op")
 
-    row_stream = stream_sqlite(str(db), args.session_id,
-                               start_frame=args.start,
-                               want_pose=args.draw_pose,
-                               kps_parquet_path=kps_pq,
-                               want_masks=args.draw_masks,
-                               masks_parquet_path=masks_pq)
+    with _shown_lock:
+        _shown.update(W=W, H=H, fps=fps)
+    kps_pre = load_kps_index(args.session_id, kps_pq) if args.draw_pose else None
+
+    def open_stream(start):
+        return stream_sqlite(str(db), args.session_id,
+                             start_frame=start,
+                             want_pose=args.draw_pose,
+                             kps_parquet_path=kps_pq,
+                             want_masks=args.draw_masks,
+                             masks_parquet_path=masks_pq,
+                             preloaded_kps=kps_pre)
+
+    row_stream = open_stream(args.start)
     try:
         next_fi, next_fdt, next_rows = next(row_stream)
         log(f"First track frame_index: {next_fi}  rows: {len(next_rows)}")
@@ -911,6 +1186,9 @@ def _video_loop(args, assignment, scores_df, session_start_dt, vision_index=None
     current_fdt = None
     stream_done = False
     n_frames    = 0
+    render_once = False         # show one frame while paused (after a jump)
+    last_raw    = None          # last frame read, un-annotated (for re-draws while paused)
+    last_dets   = []
 
     kp_thresh_eff = args.kp_thresh
     if args.hide_occluded: kp_thresh_eff = max(kp_thresh_eff, 0.5)
@@ -922,10 +1200,55 @@ def _video_loop(args, assignment, scores_df, session_start_dt, vision_index=None
     # keeps boxes and poses visible on non-sampled frames
     det_cache = {}
 
+    def publish(img):
+        global _latest_jpeg
+        ok2, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if ok2:
+            with _latest_jpeg_lock:
+                _latest_jpeg = buf.tobytes()
+
+    def draw_label_marks(img, dets, selected):
+        """Hand-labelled tracks get a white inner frame; the selected one a thick yellow one."""
+        for d in dets:
+            tid = int(d["temp_id"])
+            x1, y1, x2, y2 = (int(round(float(d[k]))) for k in ("x1", "y1", "x2", "y2"))
+            if tid in HAND_LABELS:
+                cv2.rectangle(img, (x1 + 3, y1 + 3), (x2 - 3, y2 - 3), (255, 255, 255), 1)
+            if selected is not None and tid == selected:
+                cv2.rectangle(img, (x1 - 3, y1 - 3), (x2 + 3, y2 + 3), (0, 230, 255), 3)
+
     while True:
         if STATE.quit: break
 
-        if STATE.paused:
+        # ── jump requested from the browser (labeling list) ──────────────────
+        seek = STATE.take_seek()
+        if seek is not None:
+            target = max(0, seek[0])
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+            frame_idx = target
+            det_cache.clear()
+            row_stream = open_stream(target)
+            stream_done = False
+            try:
+                next_fi, next_fdt, next_rows = next(row_stream)
+            except StopIteration:
+                stream_done = True
+            render_once = True
+            log(f"jumped to frame {target}" + (f" (t{seek[1]})" if seek[1] is not None else ""))
+
+        if STATE.paused and not render_once:
+            # selection or label changed: re-draw the paused frame
+            if STATE.take_redraw() and last_raw is not None:
+                img = last_raw.copy()
+                _s = STATE.snapshot()
+                for d in last_dets:
+                    tid = int(d["temp_id"])
+                    _aid = HAND_LABELS.get(tid, assignment.get(tid))
+                    draw_box(img, d["x1"], d["y1"], d["x2"], d["y2"], tid, d["conf"],
+                             animal_id=_aid, show_bbox=_s["show_bbox"], show_id=_s["show_id"],
+                             show_pose=False, show_direction=False)
+                draw_label_marks(img, last_dets, _s["selected_tid"])
+                publish(img)
             time.sleep(0.05)
             continue
 
@@ -944,7 +1267,7 @@ def _video_loop(args, assignment, scores_df, session_start_dt, vision_index=None
         # before this loop, so `frame` held an old image while `frame_idx`
         # kept climbing underneath it — every ff grab desynced the overlay
         # from the picture by up to (ff_speed-1) frames. ──────────────────
-        if ff_speed > 1:
+        if ff_speed > 1 and not render_once:
             for _ in range(ff_speed-1):
                 if not cap.grab(): break
                 frame_idx+=1; n_frames+=1
@@ -953,6 +1276,7 @@ def _video_loop(args, assignment, scores_df, session_start_dt, vision_index=None
         ok, frame = cap.read()
         if not ok:
             log("End of video."); break
+        last_raw = frame.copy()
 
         # ── catch the track stream up to (at most) frame_idx, keeping the
         # MOST RECENT sample seen along the way. The old code required
@@ -997,11 +1321,17 @@ def _video_loop(args, assignment, scores_df, session_start_dt, vision_index=None
             current_fdt = session_start_dt + timedelta(seconds=frame_idx/fps)
         if current_fdt: STATE.set_dt(current_fdt)
 
+        last_dets = list(dets)
+        with _shown_lock:
+            _shown["frame_index"] = frame_idx
+            _shown["dets"] = [{k: d[k] for k in ("temp_id", "x1", "y1", "x2", "y2")}
+                              for d in dets]
+
         if _show_zones and zone_pairs:
             draw_zones(frame, zone_pairs)
 
         for d in dets:
-            _aid = assignment.get(int(d["temp_id"]))
+            _aid = HAND_LABELS.get(int(d["temp_id"]), assignment.get(int(d["temp_id"])))
 
             # Live classification (all temp_ids, requires draw_pose / kps loaded)
             _feats = classify_frame_features(d) if d.get("kps") else None
@@ -1041,11 +1371,11 @@ def _video_loop(args, assignment, scores_df, session_start_dt, vision_index=None
             cv2.putText(frame,lbl,(sx,sy),cv2.FONT_HERSHEY_SIMPLEX,1.1,(0,0,0),4,cv2.LINE_AA)
             cv2.putText(frame,lbl,(sx,sy),cv2.FONT_HERSHEY_SIMPLEX,1.1,(0,220,255),2,cv2.LINE_AA)
 
+        draw_label_marks(frame, dets, _snap["selected_tid"])
+
         # encode to JPEG and publish
-        ok2, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-        if ok2:
-            with _latest_jpeg_lock:
-                _latest_jpeg = buf.tobytes()
+        publish(frame)
+        render_once = False
 
         frame_idx+=1; n_frames+=1
         if args.limit>0 and n_frames>=args.limit:
@@ -1103,7 +1433,7 @@ def parse_args():
 # Main
 # ═══════════════════════════════════════════════════════════════════════════════
 def main():
-    global SENSOR_DATA, SENSOR_AIDS, SESSION_ID
+    global SENSOR_DATA, SENSOR_AIDS, SESSION_ID, LABELS, TRACK_INFO, SESSION_START
     args = parse_args()
     cache = Path(args.cache).expanduser()
 
@@ -1224,6 +1554,26 @@ def main():
             except: pass
         session_end_dt = session_start_dt
 
+    SESSION_START = session_start_dt
+
+    # ── hand labels (identity/labels/<sid>.csv on Drive, local copy in the cache) ──
+    try:
+        c4 = sqlite3.connect(f"file:{tracks_db}?mode=ro", uri=True)
+        TRACK_INFO = {int(t): (int(f0), int(f1), int(n)) for t, f0, f1, n in c4.execute(
+            "SELECT temp_id, MIN(frame_index), MAX(frame_index), COUNT(*) FROM raw_tracks "
+            "WHERE session_id=? AND temp_id IS NOT NULL GROUP BY temp_id", (args.session_id,))}
+        c4.close()
+        LABELS = identity_labels.SessionLabels(args.session_id, cache, log=log)
+        LABELS.pull()
+        if LABELS.unpushed:
+            LABELS.push_async()
+        HAND_LABELS.update(LABELS.current())
+        log(f"Labeling on: {len(TRACK_INFO)} tracks, {len(HAND_LABELS)} hand-labelled — "
+            f"click a cow in the browser to label its track")
+    except Exception as e:
+        LABELS = None
+        log(f"WARNING: hand labeling unavailable: {e}")
+
     # ── sensor data — always auto-discovered from Drive by session time window ──
     if session_start_dt is not None and session_end_dt is not None:
         log("Auto-discovering collar data from Drive...")
@@ -1244,6 +1594,10 @@ def main():
     # ── SIGINT ───────────────────────────────────────────────────────────────
     def _sigint(s,f):
         log("Interrupted.")
+        if LABELS is not None and LABELS.unpushed:
+            log("uploading labels before exit ...")
+            log("labels on Drive" if LABELS.push() else
+                f"labels kept locally ({LABELS.path}); they upload next time this session is opened")
         os._exit(0)
     _sig.signal(_sig.SIGINT, _sigint)
 
