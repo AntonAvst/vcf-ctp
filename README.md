@@ -133,7 +133,7 @@ All blocked scripts accept `--bypass_upload_check` to skip the flag check and pr
 - Runs YOLO detection + ByteTrack/BoT-SORT tracking + YOLOv8-Pose (26 kp) + Embedder128 (MobileNetV3 → 128D L2-norm)
 - **Frozen embedder projection** — the 576→128 layer after the ImageNet backbone is untrained; it used to be drawn at random by `nn.Linear` on every run, so embeddings from different runs were in different coordinate systems and not comparable. Now it is created once (`embedder_proj.py create`, fixed seed, same distribution as `nn.Linear`'s own init) and loaded from `params.yaml → models.embedder_proj` (`models/embedder/embedder_proj_v1.npz`, sha `df3345346241f84a`) on every run; `track_and_dump.py` refuses to start without it. Each session records the projection's hash (`video_sessions.embedder_proj_sha`, `run_info.json`): embeddings are only comparable between sessions with the same hash. Sessions tracked before this (NULL hash) must be re-tracked. See Key Design Decision 31.
 - **`db_mode` (cli.yaml `track_and_dump.db_mode`)**:
-  - `session` (default, batch Phase 1) — each video writes its own `outputs/<sid>/tracks.db` (its `raw_tracks` + its `video_sessions` row), uploaded next to its parquets. The canonical `calving_project.db` is never pulled or pushed, and reconcile is **not** run — identity is a separate, later step over all sessions (see Key Design Decision 32). `display_tracks.py` reads them from `outputs/<sid>/tracks.db` (pick with no `--video`); `assign_identity.py`, `pipeline_check.py` and `reconcile.py` still read the canonical DB, so they don't see these sessions yet (Phase 2).
+  - `session` (default, batch Phase 1) — each video writes its own `outputs/<sid>/tracks.db` (its `raw_tracks` + its `video_sessions` row), uploaded next to its parquets. The canonical `calving_project.db` is never pulled or pushed, and reconcile is **not** run — identity is a separate, later step over all sessions (see Key Design Decision 32). `display_tracks.py`, `assign_identity.py`, `pipeline_check.py` and `reconcile.py` still read the canonical DB, so they don't see these sessions yet (Phase 2).
   - `shared` — the old behaviour: pull the canonical DB, write into it, push it, run reconcile.
 - **Per-session outputs** (`outputs/<sid>/`, local then Drive): `tracks.db` (session mode), `embeds_part*.parquet`, `kps_part*.parquet`, `params_track.yaml`, `run_info.json` (model paths + sha256 of detector / pose / projection, params hash, git commit, versions, fps, frame size, row counts, night fraction), and `track_log.txt` (added by `batch_runner.py`)
 - **Exit code** (for `batch_runner.py`): `0` every video ok and uploaded · `1` a video failed · `2` tracked but an upload was buffered for retry · `130` Ctrl+C. `--result_json PATH` writes each video's result (status, session_id, frames, every uploaded file with its size). `--runner_logs` leaves `processing_log.csv` / `upload_log.csv` to the calling `batch_runner.py`.
@@ -202,6 +202,23 @@ Reconcile thresholds are no longer passed by `track_and_dump.py` — reconcile r
 - **Local sources** (read only, never deleted): `--local-zip ZIP`, `--local-videos DIR` (e.g. to re-track the June 17 videos). `--no-drive-zips` ignores Drive; `--only 20260723.zip` limits a run to named sources.
 - Commands: `plan` (sources + sizes, nothing downloaded) · `run` · `status` (per-zip progress, hours done, ETA from the speed so far, failures, disk) · `retry`.
 - Run it in `tmux`, ideally as `nice -n 10 python3 batch_runner.py run --workers 2` so interactive use keeps CPU priority; logs: `<staging>/batch_runner.log` + `<staging>/logs/<video>.log` (full tracker output: `tail -f`). **Progress:** every `--progress-every` seconds (default 60; 0 = off) the run prints one line per running video — `45% 383,120/850,767 frames · 31.6 fps · 3:45:10 left` — read from the tracker's progress bar, which redraws every 30 s; `status` shows the same for the running videos.
+- **Session summary:** after a video is tracked and before its local outputs are deleted, the runner runs `summarize_session.py <outdir> --upload` (same worker slot, own process, log appended to the video's log). A failed summary never fails the video; redo it later with `summarize_session.py --from-drive all`. `--no-summary` turns it off.
+
+### `summarize_session.py` — per-session summary for the identity module
+
+Reads one session's raw outputs once (`tracks.db`, `embeds_part*`, `kps_part*`, `run_info.json`) and writes `outputs/<sid>/summary/`, a few MB that the identity solve and cow timeline work on instead of the GBs of per-frame data:
+
+| File | Rows | Contents |
+|---|---|---|
+| `track_summary.parquet` | one per raw `temp_id` | time span (s, farm clock), frame range, row / embed / kps counts, effective frames, start and end box (median over the first / last second), size, detection confidence, quality, edge and night shares, confident posture and facing frame counts |
+| `track_embeds.parquet` | by `kind` | `track`: quality-weighted, outlier-trimmed mean per camera mode, with consistency (`cos_mean`, `cos_std`, `cos_p10`) and the raw ID-switch statistics (`split_gap`, `split_frac`, `split_interleave`, `split_t`) · `slot`: mean per pose slot (posture × facing) per camera mode · `window`: mean per 5-minute clock window, for tracks spanning more than one |
+| `track_seconds.parquet` | one per `temp_id` per second | median box, detection confidence, quality, camera mode, confident posture / facing frame counts |
+| `session_summary.json` | — | session row, `run_info`, input alignment, output sizes, data-quality statistics for the thesis metrics, timings, peak memory, versions |
+
+- No identity decisions: no stitching, noise filter or switch thresholds — those run on the summary and can be re-tuned without re-reading raw data. Fixed here (change = re-run from Drive, never re-track): appearance-quality weights, robust-mean trimming, posture / facing extractors.
+- Rows are matched to the parquets through `raw_tracks.embed_parquet_row` / `kps_parquet_row`, checked against `(frame_index, temp_id)`; a key join is used if the pointers disagree (`session_summary.json` → `inputs`).
+- `python3 summarize_session.py <session_dir> [--upload] [--out DIR]` · `--from-drive SESSION_ID|all [--force] [--keep]` downloads one session at a time into `<local_root>/summary_work/`, summarises, uploads, deletes. `all` skips sessions whose summary is current (same summary version, and not re-tracked since).
+- Measured on a synthetic 1.6M-row session: 74 s (posture / facing extraction is ~70% of it), peak memory 1.6 GB, 13.7 MB written from 1.8 GB.
 
 ---
 
@@ -332,14 +349,12 @@ vision_features/
 - Streams annotated video as MJPEG via Flask; sensor charts rendered server-side as PNG via matplotlib
 - Opens `http://localhost:5000` automatically in the Windows browser (via `cmd.exe /c start`)
 - Pulls canonical DB from Drive via `drive_manager` at startup; checks `db` dirty flag
-- **Batch videos (no `--video`):** asks for a date, then one of that date's videos that `batch_runner.py` has tracked (from `~/thesis_workspace/batch/state.json`, read only). Tracks come from the session's own `outputs/<sid>/tracks.db` + `kps_part*.parquet`, pulled into `~/thesis_workspace/display_cache/sessions/<sid>/` (only files whose size differs from Drive's). The video is taken from, in order: `display_cache/videos/`, anywhere under `~/thesis_workspace`, a loose copy under `raw_data/` on Drive, batch_runner's own zip if it is complete on disk (read only), or its zip downloaded to `display_cache/zips/` — only that video is extracted to `display_cache/videos/` and the downloaded zip is deleted. Downloads keep `--min-free-gb` (25) free, like the runner. The shared DB then only supplies identities; if it can't be pulled the viewer warns and goes on. Safe to run alongside `batch_runner.py` (`helper: batch_videos.py`).
-- `--video` for a session not in the shared DB falls back to its `outputs/<sid>/tracks.db` on Drive the same way. Masks are never on Drive, so `draw_masks` shows nothing for batch sessions.
 - Labels each raw temp_id with its manual assignment, else its id from the last reconcile run (`session_assignments`)
 - Runs live posture + facing classification per frame if `vision_features/` is present (optional import)
 - **`draw_masks` (cli.yaml; QA/visualization only):** overlays segmentation mask polygons as a translucent fill + outline, drawn beneath the bbox/label pills so text stays legible. Reads `outputs/<session_id>/qa_masks/masks_part*.parquet` — the file `track_and_dump.py` produces with `save_masks: true`. No-op with a log warning if that file doesn't exist for the session (re-run `track_and_dump.py` with `save_masks: true` first). Toggleable live in-browser ("🎭 Mask" button), same generic toggle mechanism as Bbox/Pose/Direction — flips `STATE.show_mask` via `POST /api/control {action: "toggle_mask"}`.
 - Browser controls: pause / fast-forward (1×/2×/4×/8×) / quit; sensor chart auto-refreshes every 3 s; feature toggles: Bbox, ID, Keypoints, Pose, Direction, Mask
 - Shows the session_id as stored in the DB at the top of the right panel, with a Copy button (for `assign_identity.py --session`, `pipeline_check.py --session`, `reconcile.py --session`)
-- CLI: `--video` (omit to pick a batch video), `--staging`, `--cache`, `--drive-folder`, `--min-free-gb`, `--session_id` (override), `--start N` (first frame, overrides `cli.yaml` for this run — the review queue's commands use it), `--bypass_upload_check`, `--params`. All overlay options (`draw_pose`, `draw_masks`, `kp_index`, `kp_conf_thresh`, `hide_occluded`, `port`, `start`, `limit`, …) are in `cli.yaml` → `display_tracks:`. Its `kp_conf_thresh` is a display filter only, independent of `params pose.kp_conf_thresh`.
+- CLI: `--video`, `--session_id` (override), `--start N` (first frame, overrides `cli.yaml` for this run — the review queue's commands use it), `--bypass_upload_check`, `--params`. All overlay options (`draw_pose`, `draw_masks`, `kp_index`, `kp_conf_thresh`, `hide_occluded`, `port`, `start`, `limit`, …) are in `cli.yaml` → `display_tracks:`. Its `kp_conf_thresh` is a display filter only, independent of `params pose.kp_conf_thresh`.
 - Requires: `pip install flask`
 
 ---
@@ -897,16 +912,42 @@ raw_data/videos/                            # LOCAL ONLY — never synced
 - [ ] **Phase 2 — global identity** (design agreed, not built): per-session `tracklets.parquet` (stitching, noise filter, appearance quality, collar candidates, posture/facing, boundary dwells) → one global solve over all tracklets (collar + manual anchors, time-local appearance references, cross-camera crossings, can't-be-the-same-cow constraints) → per-session timeline. Replaces reconcile's cosine resolver / temp galleries / synthetic ids / duplicate resolver; `display_tracks.py`, `assign_identity.py`, `pipeline_check.py` to read per-session `tracks.db`. Needs collar data for 15 Jun–30 Jul.
 - [ ] Scale the frame-count thresholds for `sampling.save_every: 3` (`noise_filter.min_detections`, `gallery.min_embeds`, `cosine_resolver.min_embeds`, `vision.min_slot_frames`, `robust_mean.min_frames_for_trim`, `id_switch.min_frames`, `timeline.embed_mean_min_frames`) — still their save_every-1 values, so each now requires 3× the time; `pipeline_check selfcheck` prints them in seconds. Or convert them to seconds in params so they follow save_every.
 
+- [x] resolve session id logic (video name, time, etc...) — see Key Design Decision 23 / `make_session_id`
+- [x] change day-night logic to grayscale vs rgb — per-frame camera-mode detection in `track_and_dump.py`, stored in `raw_tracks.is_night`, routed per row everywhere downstream; see Key Design Decision 25
+- [x] Gallery Builder runs twice when the Duplicate Resolver merges anything — replaced by a single Gallery commit per run with per-source weights (`gallery.source_weights`). Also: the timeline, `temp_id_merges` and pending `boundary_observations` are now replaced on re-run instead of duplicated, and boundary match outcomes are recorded so a re-run re-applies them.
+  - [x] Contribution ledger: re-running a session no longer re-applies its flat- or pose-gallery update — `gallery_ledger.py`, see Key Design Decision 26.
+- [x] Per-frame appearance quality weight — `appearance_quality.py`; box size ramp + frame-edge penalty, effective-frame thresholds, weighted pose slots and boundary embeddings. `video_sessions.frame_w/frame_h` added (new sessions only).
   - [ ] Calibrate `appearance_quality.min_px` / `full_px` once embeddings are available: per-frame agreement with its track's mean vs box size, per camera. 24 / 96 are provisional (June 16 boxes: median ~40 px).
+- [x] ~~The Cosine Resolver's soft update overwrites `reid_registry.match_method`~~ — `match_method` is now upgrade-only (best source ever seen), and `assign_identity.py` reads `session_assignments` instead of it (Key Design Decision 28)
+- [x] Identity record — `session_assignments` replaces append-only `known_temp_ids`; display_tracks.py, the Cosine Resolver's temp step and assign_identity.py read it (also fixes assign_identity's `→ None`: it never selected `real_id`)
 - [x] Gate cosine matches before they update a gallery — `gallery.cosine_gate` (Key Design Decision 29)
   - [ ] Calibrate `threshold_margin` / `second_best_margin`: on kinetically confirmed tracks, compare the margin a cosine query would have had for right vs. wrong cows
+- [x] Carry a provenance tag through Manual Merge→Gallery Builder→Duplicate Resolver — `provenance` dict + `identity.source_priority` in `params.yaml`
+- [x] drop camera_id restriction in TempPoseGallery
+- [x] Delete stale Drive-side parquet parts before re-uploading on reprocess — `track_and_dump.py` removes leftover `embeds_part*`/`kps_part*` parts and crops from an earlier run of the same video after uploading (`dm.remove_stale_remote_files`). Readers only ever use the local `outputs/<session_id>/`, which is wiped before each run, so this keeps the Drive copy accurate rather than fixing a double-count.
+- [x] Cross-camera identity tracking (continuation of the point above) — see `cross_camera.py` / Boundary Rendezvous
+  - [x] Implement tier-3 motion-magnitude correlation — `make_motion_corr_fn` / `motion_magnitude_corr` in `cross_camera.py`. On synthetic tracks (same cow seen at different scales and opposite directions, 1 px jitter): same cow r≈0.998, different cows ≤0.48; still matches with up to ~1.5 s clock offset, fails at 10 s. `motion_corr_threshold` not yet checked against real crossings.
+- [x] Reset the tracker between videos in batch mode.
+- [x] Collapse match_identity.py and reconcile's inline correlation logic into one implementation — `kinetic_match.py`; `score_up_to()` and `kinetic_match.live_min_active_bins` removed (no callers). Old and new verified identical on cam26's real tracks (assignments, r, all 325 scored pairs).
+- [x] Move vision-feature constants into the config file, including CLI plumbing — `config/params.yaml` + `config/cli.yaml`, see Configuration
 - [ ] Move from strict hierarchical override to a fused confidence score once ≥3–4 matching signals exist, keeping manual as a hard override.
+- [x] Short-gap tracklet stitching — `tracklet_stitch.py`, runs before the noise filter and the Kinetic Matcher. Purely geometric; velocity extrapolation was tested and dropped (no gain).
+- [x] Minimum-occurrence-count filter — reconcile's Noise Filter step (`noise_filter:` in params.yaml). Box size was tested as an extra criterion and dropped: short tracks aren't smaller than long ones on the June 16 data, so size belongs in a per-frame appearance weight instead.
+- [x] Config file for constants/thresholds — done in one pass, not incrementally (all scripts)
 - [ ] Configurable ID-matching hierarchy (e.g. manual > kinetic = cosine > ocr) with tie-break rules.
+- [x] Gallery contribution ledger, robust to drift — `gallery_ledger.py` / `gallery_contributions`: per-session rows, day-based decay, evidence weighting, per-cow drift gate with review, exact removal, re-run safe for flat and pose galleries (Key Design Decision 26)
   - [ ] Calibrate `gallery.contribution.drift_gate_cosine` on the stored `drift` of kinetic contributions; consider a per-cow adaptive threshold (from each cow's own drift history) instead of one global value
 - [x] Robust session mean + ID-switch flag — `appearance_quality.robust_mean` / `id_switch`, flags in `id_switch_flags` (Key Design Decision 27)
+  - [x] Groups must split in time (one before, one after a switch frame) — `id_switch.max_interleave_frac`; `switch_frame` stored
+  - [x] Unresolved and synthetic tracks checked too — separate ID-switch check over every track
   - [ ] Calibrate `id_switch.min_gap` / `max_interleave_frac` on real switches
+- [x] Persist per-session cosine drift and populate embed_mean — drift per gallery contribution (`gallery_contributions.drift`); `embed_mean` + `embed_mean_is_night` per cow per window
+- [x] Synthetic-id backpropagation was unreachable inside the Cosine Resolver (it needed a temp_id with both a synthetic and a kinetic/manual id, which the Cosine Resolver never queries) — replaced by the Synthetic id resolution step, driven by `session_assignments`
 ---
 - [ ] retrain pose estimator — **in progress**, new 26-kp scheme (`cow-pose-estimation-2` v2, Roboflow, Nov 2026; see Pose Keypoint Index Map). Masked vs. raw crops as training input still undecided (masked-crop training would be an out-of-distribution shift for the current pose model).
+  - [x] `schema.py` / `track_and_dump.py` / `display_tracks.py` updated for the new scheme — `N_KP` 19→26, full `KP` enum rebuild, `BACK_KPS` re-pointed at the same four landmarks' new indices, skeleton overlay rebuilt from the dataset's own COCO-format skeleton array. Two pre-existing literal-`19` bugs found and fixed along the way (track_and_dump.py's Parquet writer, display_tracks.py's reshape) that would have silently truncated the new 26-wide arrays on write.
+  - [x] Added a limb-extension posture fallback alongside the scheme switch, since the new joints (hocks, fetlocks, hooves) support it — see Key Design Decision 30. Not yet calibrated.
+  - [x] Found and fixed a `flip_idx` bug in the Roboflow export's `data.yaml` (shipped as an identity mapping — no left/right swap on horizontal flip, corrupting left/right keypoint labels on ~half of training images under `fliplr` augmentation). Worked around by disabling `fliplr` for this training run rather than trusting the corrected list, since flipping isn't essential with a clean 565-image train set.
   - [ ] Training run in progress (YOLOv8n-pose, backbone-transfer from COCO-pretrained weights); first attempt OOM-killed by WSL2 at epoch 4, resumed with lower `--workers`/`--batch`.
   - [ ] Validate the trained model (pose mAP, qualitative spot-check) before pointing `params.yaml` → `models.pose` at it — the old 19-kp model stays in production until then.
   - [ ] Calibrate the new limb-extension thresholds and re-validate `vision.posture` / `vision.facing` against the new scheme — see Calibration.
@@ -915,6 +956,12 @@ raw_data/videos/                            # LOCAL ONLY — never synced
 - [ ] decide what to do with clumping — **blocked on evaluation**, see below
 ---
 - [x] **convert yolo detector with yolo segmentor**
+  - [x] Labeled ~858 images via Roboflow (autolabeling / Smart Polygon, SAM-assisted), pre-split train/valid/test by Roboflow export
+  - [x] Trained YOLOv8n-seg locally via Ultralytics (not Roboflow-hosted training — avoids version-pinning/export-format uncertainty; see training notes). Validation mask mAP50 ≈ 0.93, mAP50-95 ≈ 0.75 on the general val split
+  - [x] Integrated into `track_and_dump.py` — segmentation masks build background-removed crops for the **embedder only** (Problem A: background contamination); pose input and saved crops unaffected
+  - [x] QA/visualization path added: `save_masks` (track_and_dump.py, local-only, never on Drive) + `draw_masks` (display_tracks.py, toggleable overlay)
   - [ ] **No dedicated held-out clumped/touching-cow eval set was built** (explicit decision, not an oversight) — the standard random `test` split (~86 images) is the only current signal on clumping performance, and it may under-represent clumped frames since they're rare in the data. **Clumping-fix quality is therefore still unverified** — this is the open item blocking "decide what to do with clumping" above
   - [ ] Tracker mask-IoU — still box-IoU only (ByteTrack/BoT-SORT default); only worth escalating if ID-switch rate is still bad after the segmentation swap, per original plan
   - [ ] Coat-pattern fingerprinting
+  - [ ] fp16/explicit-device optimization?
+  - [ ] **Collar data — overlapping files** (overlapping rows are already deduplicated at load by `(AnimalId, datetime)`; what remains is avoiding duplicate storage):

@@ -86,7 +86,8 @@ POLL_S = 15
 UPLOAD_RETRY_EVERY_S = int(os.environ.get("BATCH_RETRY_S", 600))       # upload_pending re-checks
 DOWNLOAD_BACKOFF_S = int(os.environ.get("BATCH_DL_BACKOFF_S", 900))      # 15 min, 30 min, ...
 DOWNLOAD_BACKOFF_MAX_S = 3600                                            # ... at most 1 h apart
-TQDM_REDRAW_S = 30          # how often a tracker writes its progress bar to its log
+SUMMARY_TIMEOUT_S = 3 * 3600   # summarize_session.py on one video's outputs
+TQDM_REDRAW_S = 30         # how often a tracker writes its progress bar to its log
 
 _stop = {"now": False}
 _procs: set = set()                 # running child processes (trackers, rclone downloads)
@@ -684,6 +685,8 @@ class Runner:
             out.update(session_id=res["session_id"], frames=res.get("frames"),
                        outdir=res.get("outdir"), uploads=res.get("uploads", []),
                        tracked=now_iso())
+            if not self.args.no_summary and res.get("outdir"):
+                out["summary"] = self.summarize(name, Path(res["outdir"]), log_path)
             out.update(verify_on_drive(name, res["session_id"], Path(res["outdir"]),
                                        res.get("uploads", []), self.log))
             if out["status"] == "done":
@@ -701,6 +704,38 @@ class Runner:
         out.update(status="failed", error=why, count_attempt=True)
         return out
 
+    def summarize(self, name: str, outdir: Path, log_path: Path) -> str:
+        """Run summarize_session.py on the local outputs before they are
+        deleted, and upload its summary/ folder. Never fails the video: a
+        session whose summary failed is redone later with
+        `summarize_session.py --from-drive all`. Returns 'ok' or 'failed: ...'."""
+        cmd = [sys.executable, str(SCRIPTS_DIR / "summarize_session.py"), str(outdir), "--upload"]
+        if self.args.params:
+            cmd += ["--params", self.args.params]
+        t0 = time.time()
+        with open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(f"\n===== {now_iso()} summary: {' '.join(cmd)}\n")
+            lf.flush()
+            proc = subprocess.Popen(cmd, cwd=str(SCRIPTS_DIR), stdout=lf, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, PYTHONUNBUFFERED="1"),
+                                    start_new_session=True)
+            _register(proc)
+            try:
+                rc = proc.wait(timeout=SUMMARY_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = "timeout"
+            finally:
+                _unregister(proc)
+        if rc == 0:
+            self.log(f"  {name}: summary written and uploaded in {fmt_h(time.time() - t0)}")
+            return "ok"
+        why = ("killed (out of memory?)" if rc in (-9, 137) else
+               "timed out" if rc == "timeout" else f"exit code {rc}")
+        self.log(f"  {name}: summary FAILED ({why}) — tracking is unaffected; redo it later with "
+                 f"summarize_session.py --from-drive all  (log: {log_path})")
+        return f"failed: {why}"
+
     # ── applying results (main thread) ────────────────────────────────────────
 
     def apply(self, name: str, out: dict) -> None:
@@ -708,7 +743,8 @@ class Runner:
         status = out["status"]
         if out.get("count_attempt"):
             v["attempts"] += 1
-        for k in ("log", "processing_s", "session_id", "frames", "outdir", "uploads", "tracked"):
+        for k in ("log", "processing_s", "session_id", "frames", "outdir", "uploads", "tracked",
+                  "summary"):
             if k in out:
                 v[k] = out[k]
         v["status"] = status
@@ -1175,6 +1211,9 @@ def main() -> None:
             p.add_argument("--progress-every", type=int, default=60, metavar="SECONDS",
                            help="print each running video's progress this often "
                                 "(default 60; 0 = off)")
+            p.add_argument("--no-summary", action="store_true",
+                           help="don't run summarize_session.py on each video's outputs "
+                                "before they are deleted")
             p.add_argument("--tracker-cmd", default=None, help=argparse.SUPPRESS)
     sub.add_parser("status")
     p = sub.add_parser("retry")
