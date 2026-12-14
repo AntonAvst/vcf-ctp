@@ -6,7 +6,10 @@ Replaces the X11/SDL2 GUI with a Flask web server that streams annotated
 video as MJPEG and renders sensor charts as PNG via matplotlib.
 No X11, Wayland, or SDL2 required — runs in any Windows browser over localhost.
 
-Usage:  same CLI as before.
+Usage:
+  python3 display_tracks.py                 # pick a batch-tracked video: date → video
+                                            # (fetched from Drive / its zip if needed)
+  python3 display_tracks.py --video "$VID"  # a specific local video, as before
 Opens:  http://localhost:5000  (auto-launched in Windows browser)
 Stop:   Ctrl+C in terminal, or click Quit in browser.
 """
@@ -36,6 +39,7 @@ from drive_manager import DriveManager, DriveNotSyncedError, DriveUnavailableErr
 from track_and_dump import parse_filename, make_session_id
 import config
 import identity_record
+import batch_videos
 try:
     import cross_camera
 except Exception as _e:
@@ -346,7 +350,9 @@ def stream_sqlite(db_path, session_id, start_frame=0, want_pose=False, kps_parqu
         if not part_files and Path(kps_parquet_path).exists():
             part_files = [Path(kps_parquet_path)]
         if part_files:
-            kps_df = pd.concat([pd.read_parquet(str(p)) for p in part_files], ignore_index=True)
+            kps_df = pd.concat([pd.read_parquet(str(p), columns=["session_id", "frame_index",
+                                                                 "temp_id", "kps", "kps_kconf"])
+                                for p in part_files], ignore_index=True)
             kps_df = kps_df[kps_df["session_id"]==session_id].copy()
             kps_df["frame_index"] = kps_df["frame_index"].astype(int)
             kps_df["temp_id"]     = kps_df["temp_id"].astype(int)
@@ -827,13 +833,17 @@ def api_sensor_chart():
 # ═══════════════════════════════════════════════════════════════════════════════
 # Video loop  (background thread)
 # ═══════════════════════════════════════════════════════════════════════════════
-def _video_loop(args, assignment, scores_df, session_start_dt, vision_index=None, db_path=None):
+def _video_loop(args, assignment, scores_df, session_start_dt, vision_index=None, db_path=None,
+                session_dir=None):
     global _latest_jpeg
 
     vid = Path(args.video)
-    db = Path(db_path)   # always supplied by main() — no CLI fallback (no --db arg exists)
-    kps_pq   = str(db.parent / "outputs" / args.session_id / "kps.parquet")
-    masks_pq = str(db.parent / "outputs" / args.session_id / "qa_masks" / "masks.parquet")
+    # db_path: the DB holding this session's raw_tracks + video_sessions — the
+    # per-session outputs/<sid>/tracks.db (batch, db_mode session) or the shared DB.
+    db = Path(db_path)
+    sdir = Path(session_dir) if session_dir else db.parent / "outputs" / args.session_id
+    kps_pq   = str(sdir / "kps.parquet")
+    masks_pq = str(sdir / "qa_masks" / "masks.parquet")
 
     cap = cv2.VideoCapture(str(vid))
     if not cap.isOpened():
@@ -1058,7 +1068,18 @@ def parse_args():
     ap = argparse.ArgumentParser(
         description="Browser track visualiser. Overlay options: config/cli.yaml "
                     "(display_tracks:).")
-    ap.add_argument("--video",      required=True)
+    ap.add_argument("--video",      default="",
+                    help="local video to show. Omit to pick from the videos batch_runner.py "
+                         "has tracked (date → video); missing videos are fetched from Drive")
+    ap.add_argument("--staging", default=str(batch_videos.DEFAULT_STAGING),
+                    help="batch_runner staging folder holding state.json (default %(default)s)")
+    ap.add_argument("--cache", default=str(batch_videos.DEFAULT_CACHE),
+                    help="where fetched videos and session outputs are kept (default %(default)s)")
+    ap.add_argument("--drive-folder", default=batch_videos.DEFAULT_DRIVE_FOLDER,
+                    help="Drive folder searched for a loose copy of the video (default %(default)s)")
+    ap.add_argument("--min-free-gb", type=float, default=25.0,
+                    help="free disk always kept when downloading (default %(default)s, "
+                         "same as batch_runner)")
     # NOTE: no --db argument. The DB is always the canonical copy pulled from
     # Drive via drive_manager.py.
     ap.add_argument("--session_id", default="",
@@ -1084,6 +1105,21 @@ def parse_args():
 def main():
     global SENSOR_DATA, SENSOR_AIDS, SESSION_ID
     args = parse_args()
+    cache = Path(args.cache).expanduser()
+
+    # ── which video: picked from the batch record, or --video ────────────────
+    session_dir = None          # local folder with this session's tracks.db + kps parquets
+    batch_entry = None
+    if not args.video:
+        batch_entry, bstate = batch_videos.pick_video(Path(args.staging), cache)
+        args.session_id = args.session_id or batch_entry["v"]["session_id"]
+        session_dir = batch_videos.ensure_session_files(args.session_id, cache, batch_entry["v"])
+        if session_dir is None:
+            log(f"ERROR: no tracks.db for {args.session_id} on Drive (outputs/{args.session_id}/)")
+            return
+        args.video = str(batch_videos.ensure_video(
+            batch_entry, bstate, Path(args.staging), cache,
+            drive_folder=args.drive_folder, min_free_gb=args.min_free_gb))
 
     vid = Path(args.video)
     if not vid.exists(): raise FileNotFoundError(f"Video not found: {vid}")
@@ -1093,26 +1129,56 @@ def main():
         args.session_id = make_session_id(str(vid))
         log(f"session_id auto-derived: {args.session_id}")
     else:
-        log(f"session_id (manual override): {args.session_id}")
+        log(f"session_id: {args.session_id}")
     SESSION_ID = args.session_id
 
-    # ── Drive: pull canonical DB before reading ───────────────────────────────
+    # ── Drive: pull canonical DB ──────────────────────────────────────────────
+    # Batch sessions (db_mode session) have their tracks in their own tracks.db;
+    # the shared DB then only supplies identities (manual / reconcile), so a
+    # problem with it is a warning, not a stop.
     dm = DriveManager(bypass=args.bypass_upload_check, caller=__file__)
+    db = None
     try:
         dm.check_flag("db")
-    except DriveNotSyncedError as e:
-        log(f"ERROR: {e}")
-        log("Use --bypass_upload_check to proceed with current Drive state.")
-        return
-    try:
-        db = dm.pull_db(allow_stale=args.bypass_upload_check)
-    except DriveUnavailableError as e:
-        log(f"ERROR pulling DB: {e}")
-        return
+        db = dm.pull_db(allow_stale=args.bypass_upload_check or session_dir is not None)
+    except (DriveNotSyncedError, DriveUnavailableError) as e:
+        if session_dir is None:
+            log(f"ERROR: {e}")
+            log("Use --bypass_upload_check to proceed with current Drive state.")
+            return
+        log(f"WARNING: shared DB not pulled ({e}) — identities may be missing or stale")
+        from drive_manager import LOCAL_DB_PATH
+        db = LOCAL_DB_PATH if LOCAL_DB_PATH.exists() else None
+
+    # ── where this session's tracks are ──────────────────────────────────────
+    if session_dir is None:
+        has_rows = False
+        if db is not None and Path(db).exists():
+            try:
+                c = sqlite3.connect(str(db))
+                has_rows = c.execute("SELECT 1 FROM raw_tracks WHERE session_id=? LIMIT 1",
+                                     (args.session_id,)).fetchone() is not None
+                c.close()
+            except sqlite3.OperationalError:
+                pass
+        if not has_rows:
+            log(f"{args.session_id} not in the shared DB — looking for its batch outputs on Drive")
+            session_dir = batch_videos.ensure_session_files(args.session_id, cache)
+            if session_dir is None:
+                log("No tracks for this session (shared DB or outputs/<sid>/tracks.db).")
+                return
+    tracks_db = Path(session_dir) / "tracks.db" if session_dir else Path(db)
+    log(f"Tracks from: {tracks_db}")
+    if db is None:
+        db = tracks_db          # no shared DB at all: identities/vision features just come up empty
 
     # ── identity assignment ──────────────────────────────────────────────────
     assignment = {}
     try:
+        if Path(db) == tracks_db and session_dir is not None:
+            # no shared DB: don't let identity_record.ensure() write into the
+            # cached tracks.db (its size is how the cache is checked against Drive)
+            raise RuntimeError("no shared DB available")
         conn = sqlite3.connect(str(db))
         for tid,aid in conn.execute(
                 "SELECT temp_id,real_id FROM manual_assignments WHERE session_id=?",
@@ -1135,10 +1201,16 @@ def main():
     session_end_dt = None
     try:
         from datetime import datetime as _dt2
-        c2=sqlite3.connect(str(db))
-        row=c2.execute("SELECT start_dt, end_dt FROM video_sessions WHERE session_id=?",
-                       (args.session_id,)).fetchone()
-        c2.close()
+        row=None
+        for _p in dict.fromkeys([str(tracks_db), str(db)]):
+            c2=sqlite3.connect(_p)
+            try:
+                row=c2.execute("SELECT start_dt, end_dt FROM video_sessions WHERE session_id=?",
+                               (args.session_id,)).fetchone()
+            except sqlite3.OperationalError:
+                row=None
+            c2.close()
+            if row: break
         if row and row[0]:
             session_start_dt=_dt2.fromisoformat(str(row[0]))
             session_end_dt=_dt2.fromisoformat(str(row[1])) if row[1] else session_start_dt
@@ -1178,7 +1250,8 @@ def main():
     # ── video thread ─────────────────────────────────────────────────────────
     vt = threading.Thread(
                             target=_video_loop,
-                            args=(args, assignment, None, session_start_dt, vision_index, str(db)),
+                            args=(args, assignment, None, session_start_dt, vision_index,
+                                  str(tracks_db), session_dir),
                             daemon=True)
     vt.start()
 
@@ -1207,6 +1280,7 @@ if __name__ == "__main__":
 
 
 # Example usage:
+# python3 display_tracks.py                 # pick a batch-tracked video (date → video)
 # python3 display_tracks.py --video "$VID"
 # Overlays (draw_pose, kp_index, hide_occluded, kp_conf_thresh, ...) are set in
 # config/cli.yaml under display_tracks:.
