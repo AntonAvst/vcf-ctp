@@ -202,6 +202,7 @@ Reconcile thresholds are no longer passed by `track_and_dump.py` — reconcile r
 - **Local sources** (read only, never deleted): `--local-zip ZIP`, `--local-videos DIR` (e.g. to re-track the June 17 videos). `--no-drive-zips` ignores Drive; `--only 20260723.zip` limits a run to named sources.
 - Commands: `plan` (sources + sizes, nothing downloaded) · `run` · `status` (per-zip progress, hours done, ETA from the speed so far, failures, disk) · `retry`.
 - Run it in `tmux`, ideally as `nice -n 10 python3 batch_runner.py run --workers 2` so interactive use keeps CPU priority; logs: `<staging>/batch_runner.log` + `<staging>/logs/<video>.log` (full tracker output: `tail -f`). **Progress:** every `--progress-every` seconds (default 60; 0 = off) the run prints one line per running video — `45% 383,120/850,767 frames · 31.6 fps · 3:45:10 left` — read from the tracker's progress bar, which redraws every 30 s; `status` shows the same for the running videos.
+- **Loose videos by date (`--drive-videos [FOLDER]`, default `raw_data/videos`):** instead of zips, one source per date folder written by `organize_videos.py`; each video is downloaded on its own right before tracking and deleted after, so no zip is ever on disk. `--dates 2026-07-11..2026-07-30` (or a list) picks the folders. Videos already tracked from a zip are skipped (state is keyed by file name); ones still pending from a zip are taken over by their date folder. A failed download doesn't use up an attempt: the video goes back in the queue after a back-off (15 min, 30 min, … ≤ 1 h) and `status` shows when. The viewer (`batch_videos.py`) fetches these videos straight from their date folder.
 - **Session summary:** after a video is tracked and before its local outputs are deleted, the runner runs `summarize_session.py <outdir> --upload` (same worker slot, own process, log appended to the video's log). A failed summary never fails the video; redo it later with `summarize_session.py --from-drive all`. `--no-summary` turns it off.
 
 ### `identity_labels.py` — hand labels for the identity module
@@ -220,6 +221,20 @@ Runs on the session summaries only (`outputs/<sid>/summary/`, synced to `~/thesi
 Run folder `~/thesis_workspace/identity/runs/<run_id>/` (`--upload` → `identity/runs/` on Drive): `tracks.parquet`, `chains.parquet` (with per-mode chain embeddings), `stitch_candidates.parquet` (every candidate and its decision), `same_camera_pairs.parquet`, `audit_stitches.csv` (30 random links to check in `display_tracks.py` with "Go to track"), `identity.yaml`, `run.json` (funnel, stitching decisions, chain lengths, chain consistency, constraint counts, timings).
 
 First run, 11 sessions (30 Jun – 1 Jul, 41 camera-hours): 20,806 raw tracks → 9,852 links → 7,727 chains after the noise filter (0.4% of track-seconds dropped); track-seconds in chains ≥ 10 min 46% → 61%; 1.4% of multi-track chains contain a pair of tracks that look unalike (cos < 0.7), i.e. an estimated ~5% of chains with a wrong link, to be checked by eye. 10 s per run.
+
+### `organize_videos.py` — unpack the zips into dated folders of loose videos
+
+Some zips hold videos from other dates than their name (20260711.zip held 30 Jun – 1 Jul), so the videos are re-filed by the date in their own name. For each zip under `raw_data/` (one at a time; the next downloads while the current uploads): download → for each video, take the date from its `S<YYYYMMDDhhmmss>` start → upload to `raw_data/videos/<YYYY-MM-DD>/<name>` → check its size on Drive → delete the local copy → delete the local zip. The zips on Drive are never changed. Skips videos already there with the same size; a video in two zips is uploaded once (a size mismatch is logged as a conflict, first copy kept). `raw_data/videos/index.csv` lists every video: date, camera, start, end, size, source zip, status (uploaded / already_there / duplicate / conflict / no_date). Resumable from `~/thesis_workspace/organize/state.json`; reuses batch_runner's complete zips (read only).
+
+```
+python3 organize_videos.py plan                      # zips and what's done
+python3 organize_videos.py run                       # all zips (inside tmux)
+python3 organize_videos.py run --only 20260712.zip
+python3 organize_videos.py index                     # videos per date, cameras, source zips
+touch ~/thesis_workspace/organize/STOP               # stop after the current video
+```
+
+Uploading ~400 GB back to Drive takes days on a home connection; running it next to `batch_runner.py` slows both.
 
 ### `summarize_session.py` — per-session summary for the identity module
 

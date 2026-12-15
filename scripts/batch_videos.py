@@ -15,7 +15,8 @@ Used by display_tracks.py when it is started without --video:
          a. already in <cache>/videos/
          b. anywhere under ~/thesis_workspace (same name and size; the batch
             staging folder and output folders are skipped)
-         c. a loose copy on Drive (under the batch's drive folder) → downloaded
+         c. its date folder on Drive (batch_runner --drive-videos), or any loose
+            copy under the batch's drive folder → downloaded
          d. its zip: batch_runner's own copy if it is complete on disk (read
             only), else the zip is downloaded to <cache>/zips/; only this video
             is extracted, to <cache>/videos/, and a zip downloaded here is
@@ -316,6 +317,15 @@ def ensure_video(entry: dict, state: dict, staging: Path, cache: Path,
         if p.is_file():
             log(f"Video in the batch's local folder: {p}")
             return p
+    if src.get("kind") == "drive_dir":
+        rel = (src.get("members") or {}).get(v.get("member"), {}).get("rel")
+        if rel:
+            if not _disk_ok([vdir.parent], size or 0, min_free_gb, name):
+                raise SystemExit(1)
+            log(f"Downloading {rel} ...")
+            if _download(rel, dest, size or -1):
+                return dest
+            log(f"Could not download {rel} — looking elsewhere on Drive")
     # c. loose copy on Drive
     log(f"Looking for a loose copy of {name} on Drive ({drive_folder}/) ...")
     listing = _rclone_lsf(f"{dmod.DRIVE_ROOT}/{drive_folder.strip('/')}/", recursive=True) or {}

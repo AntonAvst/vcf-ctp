@@ -33,6 +33,8 @@ Usage (from scripts/):
     python3 batch_runner.py run --only 20260723.zip  # just these zips (pilot)
     python3 batch_runner.py run --local-zip ~/zip_probe/20260723.zip --no-drive-zips
     python3 batch_runner.py run --local-videos ~/thesis_workspace/raw_data/videos
+    python3 batch_runner.py run --drive-videos                 # loose videos, raw_data/videos/<date>/
+    python3 batch_runner.py run --drive-videos --dates 2026-07-11..2026-07-30   # only these dates
     python3 batch_runner.py status                   # progress, failures, ETA, disk
     python3 batch_runner.py retry VIDEO_NAME|all     # make failed videos eligible again
 
@@ -45,6 +47,13 @@ Usage (from scripts/):
 
 Local sources are never deleted: --local-zip files and --local-videos folders
 are read only. Only zips this script downloaded itself are removed.
+
+--drive-videos: instead of zips, the loose videos that organize_videos.py put in
+raw_data/videos/<YYYY-MM-DD>/ on Drive, one source per date folder. Each video
+is downloaded on its own just before it is tracked and deleted afterwards (no
+zip on disk). A video already tracked from a zip is skipped; one still pending
+from a zip is taken over by its date folder. A failed download puts the video
+back in the queue for a retry after a back-off (15 min, 30 min, ... ≤ 1 h).
 Run it inside tmux (and with `nice -n 10` to keep the laptop responsive).
 """
 
@@ -232,6 +241,49 @@ class State:
 # Drive (via rclone, same remote as drive_manager)
 # ─────────────────────────────────────────────────────────────────────────────
 
+_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def expand_dates(spec: list[str] | None) -> set[str] | None:
+    """['2026-07-11..2026-07-14', '2026-07-20'] → the set of dates; None = all."""
+    if not spec:
+        return None
+    out = set()
+    for item in spec:
+        for part in item.split(","):
+            part = part.strip()
+            if ".." in part:
+                a, b = part.split("..", 1)
+                d0, d1 = datetime.strptime(a, "%Y-%m-%d"), datetime.strptime(b, "%Y-%m-%d")
+                if d1 < d0:
+                    raise SystemExit(f"--dates {part}: end before start")
+                while d0 <= d1:
+                    out.add(d0.strftime("%Y-%m-%d"))
+                    d0 = d0.fromordinal(d0.toordinal() + 1)
+            elif part:
+                datetime.strptime(part, "%Y-%m-%d")
+                out.add(part)
+    return out
+
+
+def drive_list_videos(folder: str) -> dict[str, dict[str, int]]:
+    """{date folder: {video name: size}} of the loose videos in
+    DRIVE_ROOT/folder/<YYYY-MM-DD>/ (other files and folders are ignored)."""
+    remote = f"{dmod.DRIVE_ROOT}/{folder.strip('/')}/"
+    r = subprocess.run(["rclone", "lsf", "-R", "--files-only", "--format", "sp",
+                        "--separator", "|", remote],
+                       capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        raise RuntimeError(f"could not list {remote}: {r.stderr.strip()}")
+    out: dict[str, dict[str, int]] = {}
+    for line in r.stdout.splitlines():
+        size, _, rel = line.strip().partition("|")
+        parts = rel.split("/")
+        if len(parts) == 2 and _DATE_DIR_RE.match(parts[0]) \
+                and Path(parts[1]).suffix.lower() in VIDEO_EXTENSIONS and int(size) > 0:
+            out.setdefault(parts[0], {})[parts[1]] = int(size)
+    return out
+
 def drive_list_zips(folder: str) -> dict[str, int]:
     """{relative path under DRIVE_ROOT: size} of every .zip below `folder`."""
     remote = f"{dmod.DRIVE_ROOT}/{folder.strip('/')}/"
@@ -268,20 +320,22 @@ def drive_list_files(rel_dir: str) -> dict[str, int] | None:
     return out
 
 
-def drive_download(rel: str, dest: Path, size: int, log: Log, cancel: threading.Event) -> bool:
-    """Download DRIVE_ROOT/rel to dest (via dest.part); True if complete."""
+def drive_download(rel: str, dest: Path, size: int, log: Log, cancel: threading.Event,
+                   cancellable: bool = True, attempts: int = 3) -> bool:
+    """Download DRIVE_ROOT/rel to dest (via dest.part); True if complete.
+    cancellable=False: a STOP lets it finish (a video already started)."""
     part = dest.with_name(dest.name + ".part")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    for attempt in range(1, 4):
+    for attempt in range(1, attempts + 1):
         if cancel.is_set():
             return False
         t0 = time.time()
-        log(f"  downloading {rel} ({fmt_gb(size)}), attempt {attempt}/3 ...")
+        log(f"  downloading {rel} ({fmt_gb(size)}), attempt {attempt}/{attempts} ...")
         proc = subprocess.Popen(["rclone", "copyto", "--retries", "5", "--low-level-retries", "20",
                                  f"{dmod.DRIVE_ROOT}/{rel}", str(part)],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 start_new_session=True)
-        _register(proc, download=True)
+        _register(proc, download=cancellable)
         try:
             _, err = proc.communicate()
         finally:
@@ -298,7 +352,7 @@ def drive_download(rel: str, dest: Path, size: int, log: Log, cancel: threading.
         log(f"  download failed (rclone exit {proc.returncode}, {fmt_gb(got)} of {fmt_gb(size)}): "
             f"{(err or '').strip()[-300:]}")
         part.unlink(missing_ok=True)
-        if cancel.wait(30 * attempt):
+        if attempt < attempts and cancel.wait(30 * attempt):
             return False
     return False
 
@@ -426,7 +480,9 @@ class Runner:
 
     def refresh_sources(self) -> None:
         a, S = self.args, self.state.sources
-        if not a.no_drive_zips:
+        if getattr(a, "drive_videos", None):
+            self.refresh_drive_videos()
+        if not a.no_drive_zips and not getattr(a, "drive_videos", None):
             try:
                 zips = drive_list_zips(a.drive_folder)
             except Exception as e:
@@ -486,6 +542,30 @@ class Runner:
             self._register_videos(key)
         self.state.save()
 
+    def refresh_drive_videos(self) -> None:
+        """One source per date folder of loose videos on Drive."""
+        a, S = self.args, self.state.sources
+        folder = a.drive_videos.strip("/")
+        try:
+            listing = drive_list_videos(folder)
+        except Exception as e:
+            known = sum(1 for x in S.values() if x["kind"] == "drive_dir")
+            self.log(f"WARNING: could not list {folder}/ on Drive ({e}) — continuing with the "
+                     f"{known} date folder(s) already in state.json")
+            return
+        for date, files in sorted(listing.items()):
+            key = f"drivedir:{folder}/{date}"
+            src = S.setdefault(key, {"kind": "drive_dir", "ref": f"{folder}/{date}", "name": date,
+                                     "status": "open", "added": now_iso()})
+            members = src.setdefault("members", {})
+            for name, size in files.items():
+                members[name] = {"size": size, "rel": f"{folder}/{date}/{name}"}
+            src["size"] = sum(m["size"] for m in members.values())
+            if src["status"] in ("done", "done_with_failures") and any(
+                    self.state.videos.get(n, {}).get("status") != "done" for n in files):
+                src["status"] = "open"                 # new videos appeared in this folder
+            self._register_videos(key)
+
     def selected_sources(self) -> list[str]:
         S = self.state.sources
         keys = sorted(S, key=lambda k: (S[k]["kind"] != "drive_zip", S[k]["name"]))
@@ -495,9 +575,19 @@ class Runner:
             missing = only - {S[k]["name"] for k in keys} - {S[k]["ref"] for k in keys}
             if missing:
                 raise SystemExit(f"--only: not found among the sources: {sorted(missing)}")
-        if self.args.no_drive_zips:
+        if self.args.no_drive_zips or getattr(self.args, "drive_videos", None):
             keys = [k for k in keys if S[k]["kind"] != "drive_zip"]
         keys = [k for k in keys if S[k]["status"] != "gone"]
+        if getattr(self.args, "drive_videos", None):
+            folder = self.args.drive_videos.strip("/")
+            dates = expand_dates(getattr(self.args, "dates", None))
+            dirs = [k for k in keys if S[k]["kind"] == "drive_dir"
+                    and S[k]["ref"].rsplit("/", 1)[0] == folder
+                    and (dates is None or S[k]["name"] in dates)]
+            others = [k for k in keys if S[k]["kind"] in ("local_zip", "local_dir")]
+            named = {f"localzip:{Path(z).expanduser().resolve()}" for z in self.args.local_zip or []}
+            named |= {f"localdir:{Path(d).expanduser().resolve()}" for d in self.args.local_videos or []}
+            return dirs + [k for k in others if k in named]
         if self.args.local_zip or self.args.local_videos:
             # local sources named on this command line, plus Drive zips unless excluded
             named = {f"localzip:{Path(z).expanduser().resolve()}" for z in self.args.local_zip or []}
@@ -517,7 +607,13 @@ class Runner:
                 V[name] = {"source": key, "member": member, "size": m["size"],
                            "status": "pending", "attempts": 0}
             elif v["source"] != key:
-                m["duplicate_of"] = v["source"]
+                if src["kind"] == "drive_dir" and v["status"] in ("pending", "failed") \
+                        and self.state.sources.get(v["source"], {}).get("kind") == "drive_zip":
+                    # not tracked yet: its date folder takes it over from the zip
+                    v.update(source=key, member=member, size=m["size"])
+                    m.pop("duplicate_of", None)
+                else:
+                    m["duplicate_of"] = v["source"]
 
     def zip_path(self, key: str) -> Path:
         src = self.state.sources[key]
@@ -527,7 +623,7 @@ class Runner:
 
     def zip_ready(self, key: str) -> bool:
         src = self.state.sources[key]
-        if src["kind"] == "local_dir":
+        if src["kind"] in ("local_dir", "drive_dir"):
             return True
         zp = self.zip_path(key)
         if src["kind"] == "local_zip":
@@ -573,8 +669,16 @@ class Runner:
         return sorted(out)
 
     def eligible(self, v: dict) -> bool:
+        if v.get("retry_after", 0) > time.time():
+            return False
         return (v["status"] == "pending"
                 or (v["status"] == "failed" and v["attempts"] < self.args.max_attempts))
+
+    def next_video_retry(self, keys: list[str]):
+        """(time, name) of the soonest video waiting out a download back-off."""
+        waits = [(v["retry_after"], n) for k in keys for n, v in self.own_videos(k)
+                 if v.get("retry_after", 0) > time.time() and v["status"] in ("pending", "failed")]
+        return min(waits) if waits else None
 
     # ── limits ────────────────────────────────────────────────────────────────
 
@@ -612,6 +716,10 @@ class Runner:
         dest = self.video_dir / name
         if dest.exists() and dest.stat().st_size == m["size"]:
             return dest
+        if src["kind"] == "drive_dir":
+            ok = drive_download(m["rel"], dest, m["size"], self.log, threading.Event(),
+                                cancellable=False, attempts=2)
+            return dest if ok else None
         tmp = dest.with_name(dest.name + ".part")
         try:
             with zipfile.ZipFile(self.zip_path(key)) as zf, zf.open(m["zip_name"]) as fin, \
@@ -631,6 +739,13 @@ class Runner:
     def video_job(self, key: str, member: str, m: dict, name: str, attempt: int) -> dict:
         src_kind = self.state.sources[key]["kind"]
         path = self.extract(key, member, m)
+        if path is None and src_kind == "drive_dir":
+            n = self.state.videos[name].get("download_failures", 0) + 1
+            delay = min(DOWNLOAD_BACKOFF_S * 2 ** (n - 1), DOWNLOAD_BACKOFF_MAX_S)
+            self.log(f"  {name}: download failed ({n} time(s)) — back in the queue at "
+                     f"{datetime.fromtimestamp(time.time() + delay):%H:%M}")
+            return {"status": "pending", "error": "download failed — retrying later",
+                    "retry_after": time.time() + delay, "download_failures": n}
         if path is None:
             return {"status": "failed", "error": "extraction failed", "count_attempt": True}
 
@@ -744,9 +859,12 @@ class Runner:
         if out.get("count_attempt"):
             v["attempts"] += 1
         for k in ("log", "processing_s", "session_id", "frames", "outdir", "uploads", "tracked",
-                  "summary"):
+                  "summary", "retry_after", "download_failures"):
             if k in out:
                 v[k] = out[k]
+        if "retry_after" not in out:
+            v.pop("retry_after", None)
+            v.pop("download_failures", None)
         v["status"] = status
         v["finished"] = now_iso()
         if status == "done":
@@ -804,7 +922,8 @@ class Runner:
             if "members" not in src or src["status"] in ("done", "done_with_failures"):
                 continue
             own = self.own_videos(key)
-            if any(n in running or self.eligible(v) for n, v in own):
+            if any(n in running or self.eligible(v) or v.get("retry_after", 0) > time.time()
+                   for n, v in own):
                 continue
             if any(v["status"] == "upload_pending" for _, v in own):
                 new = "awaiting_upload"
@@ -1045,7 +1164,7 @@ class Runner:
                 # 7. finished? paused? waiting for Drive?
                 if not running and download is None and upload_retry is None:
                     if self.next_video(keys, set()) is None and self.next_download(keys) is None:
-                        retry = self.next_download_retry(keys)
+                        retry = self.next_download_retry(keys) or self.next_video_retry(keys)
                         if retry is None:
                             break
                         self.waiting(f"Waiting for Drive: next download try of {retry[1]} at "
@@ -1104,8 +1223,10 @@ class Runner:
         done_bytes = sum(v["size"] for v in done)
         done_s = sum(v.get("processing_s", 0) for v in done)
         frames = sum(v.get("frames") or 0 for v in done)
+        use_dirs = any(s["kind"] == "drive_dir" for s in S.values())
         unknown_zip_bytes = sum(s.get("size", 0) for s in S.values()
-                                if "members" not in s and s["status"] != "done")
+                                if "members" not in s and s["status"] != "done"
+                                and not (use_dirs and s["kind"] == "drive_zip"))
         left_bytes = sum(v["size"] for v in V.values() if v["status"] != "done") + unknown_zip_bytes
         try:
             workers = self.workers_file.read_text().strip()
@@ -1137,6 +1258,10 @@ class Runner:
                 w = 1
             print(f"  Remaining: {fmt_gb(left_bytes)} of video → ~{fmt_h(left_bytes * per_byte / w)} "
                   f"with {w} worker(s) at the speed so far")
+        waits = [(n, v) for n, v in V.items() if v.get("retry_after", 0) > time.time()]
+        if waits:
+            print(f"  Waiting to re-download: " + ", ".join(
+                f"{n} at {datetime.fromtimestamp(v['retry_after']):%H:%M}" for n, v in waits))
         bad = [(n, v) for n, v in V.items() if v["status"] in ("failed", "upload_pending")]
         if bad:
             print("  Needs attention:")
@@ -1189,6 +1314,14 @@ def main() -> None:
                        help="a zip already on this machine (never deleted); repeatable")
         p.add_argument("--local-videos", action="append", metavar="DIR",
                        help="a folder of loose videos (never deleted); repeatable")
+        p.add_argument("--drive-videos", nargs="?", const="raw_data/videos", default=None,
+                       metavar="FOLDER",
+                       help="track the loose videos in FOLDER/<YYYY-MM-DD>/ on Drive (written by "
+                            "organize_videos.py; default folder raw_data/videos), downloading "
+                            "one video at a time; the Drive zips are not used")
+        p.add_argument("--dates", nargs="+", metavar="DATE",
+                       help="with --drive-videos: only these date folders, e.g. 2026-07-11 "
+                            "or a range 2026-07-11..2026-07-30")
         p.add_argument("--only", action="append", metavar="NAME",
                        help="process only these sources (zip file name, e.g. 20260723.zip, "
                             "or folder path); repeatable")
