@@ -22,7 +22,7 @@ Everything is recorded in <workdir>/state.json, so after a crash, reboot or
 Ctrl+C the same command picks up where it stopped (finished zips and uploaded
 videos are skipped; a half-uploaded video is redone).
 
-Usage (from scripts/):
+Usage (from scripts/; the file works in scripts/ or scripts/utils/):
     python3 organize_videos.py plan                     # list the zips and what is done
     python3 organize_videos.py run                      # every zip under raw_data/
     python3 organize_videos.py run --only 20260712.zip  # just these zips
@@ -51,7 +51,8 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-SCRIPTS_DIR = Path(__file__).resolve().parent
+# scripts/ (where config.py and batch_runner.py live), also when this file sits in scripts/utils/
+SCRIPTS_DIR = next(p for p in Path(__file__).resolve().parents if (p / "config.py").exists())
 sys.path.insert(0, str(SCRIPTS_DIR))
 import config                                   # noqa: E402
 from batch_runner import zip_member_name   # noqa: E402  (same names as the runner's state)
