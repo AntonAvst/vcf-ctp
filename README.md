@@ -208,6 +208,19 @@ Reconcile thresholds are no longer passed by `track_and_dump.py` — reconcile r
 
 Which cow a raw track `(session_id, temp_id)` is. One CSV per session, `identity/labels/<sid>.csv` on Drive: `session_id, temp_id, cow_id, action (set|clear), frame_index, labelled_at, labeller, note`. Append-only: the latest row per track wins, and merging copies is a union of rows, so labels saved offline or on another machine are never lost. Written by `display_tracks.py`, read by `solve_identities.py` (anchors + held-out test set). `python3 identity_labels.py` summarises every session's labels on Drive; `--session SID` lists one session's.
 
+### `solve_identities.py` — identity solve over all session summaries
+
+Runs on the session summaries only (`outputs/<sid>/summary/`, synced to `~/thesis_workspace/identity/summaries/` with `--sync`), so a run over every session takes seconds to minutes; settings are in `config/identity.yaml` (separate from the frozen `params.yaml`, copied into every run). **Part 1 (built): the track graph.** Part 2 (next): anchors (hand labels from `identity_labels.py`, collar matches) and propagation.
+
+1. **Stitching** within a camera, also across consecutive video files: `short` links bridge tracker dropouts ≤ 8.5 s by position (as `tracklet_stitch.py`); `still` links rejoin a cow re-detected at the same spot up to 2 min later, needing appearance (cos ≥ 0.85) or a near-exact spot (≤ 0.1 box). A link is skipped when a real rival (another track overlapping in time) costs nearly as much; a later fragment at the same spot is not a rival.
+2. **Noise filter** on the stitched chains (< 2 s or < 8 rows).
+3. **Duplicates**: two chains on one camera whose boxes overlap (IoU ≥ 0.5) in most of their shared seconds — two boxes on one cow.
+4. **Constraints** (statistics now, enforced in part 2): chains overlapping > 1 s on one camera; on two cameras at once beyond a 60 s clock tolerance unless both are in their shared zone; a within-camera jump faster than walking speed; optional transit times between cameras.
+
+Run folder `~/thesis_workspace/identity/runs/<run_id>/` (`--upload` → `identity/runs/` on Drive): `tracks.parquet`, `chains.parquet` (with per-mode chain embeddings), `stitch_candidates.parquet` (every candidate and its decision), `same_camera_pairs.parquet`, `audit_stitches.csv` (30 random links to check in `display_tracks.py` with "Go to track"), `identity.yaml`, `run.json` (funnel, stitching decisions, chain lengths, chain consistency, constraint counts, timings).
+
+First run, 11 sessions (30 Jun – 1 Jul, 41 camera-hours): 20,806 raw tracks → 9,852 links → 7,727 chains after the noise filter (0.4% of track-seconds dropped); track-seconds in chains ≥ 10 min 46% → 61%; 1.4% of multi-track chains contain a pair of tracks that look unalike (cos < 0.7), i.e. an estimated ~5% of chains with a wrong link, to be checked by eye. 10 s per run.
+
 ### `summarize_session.py` — per-session summary for the identity module
 
 Reads one session's raw outputs once (`tracks.db`, `embeds_part*`, `kps_part*`, `run_info.json`) and writes `outputs/<sid>/summary/`, a few MB that the identity solve and cow timeline work on instead of the GBs of per-frame data:
@@ -918,7 +931,9 @@ raw_data/videos/                            # LOCAL ONLY — never synced
 - [ ] **Batch Phase 1** — track all 17 Drive zips (~382 GB, ~860 camera-hours) with `batch_runner.py`, plus re-track the 5 sessions tracked before the projection was frozen (June 17 ×3 via `--local-videos`, July 21 ×2 come with their zip).
 - [ ] **Phase 2 — global identity (identity module)**, replaces reconcile's per-session flow, cosine resolver, temp galleries, synthetic ids and duplicate resolver. Needs collar data for the tracked dates (none on Drive yet for 30 Jun – 1 Jul).
   - [x] Per-session summary — `summarize_session.py` (per raw `temp_id`, no identity decisions), run by `batch_runner.py` before local outputs are deleted, `--from-drive` for sessions already tracked
-  - [ ] `solve_identities.py` — one solve over all summaries in a date range: stitching, noise filter, collar + manual anchors, appearance, propagation both ways in time; constraints: one track per cow at a time across cameras (except cross-camera zones), walking speed within a camera, transit time between cameras. Writes decision tables per `run_id`; held-out hand labels for precision
+  - [x] `solve_identities.py` part 1 — stitching (short + still), noise filter, duplicates, constraint statistics; run folders with decision tables and `run.json`
+  - [ ] `solve_identities.py` part 2 — collar + hand-label anchors, appearance, propagation both ways in time under the constraints (one chain per cow at a time across cameras except shared zones, walking speed, transit time); held-out hand labels for precision
+  - [ ] Check `audit_stitches.csv` by eye (30 links) to measure the stitching error rate
   - [ ] `build_cow_timeline.py` — cow × window timeline with `modality_mask` for the model
   - [ ] `identity_metrics.py` — thesis figures from the summaries and decision tables
   - [x] `display_tracks.py` reads per-session `tracks.db`; [ ] `assign_identity.py`, `pipeline_check.py` still read the canonical DB
