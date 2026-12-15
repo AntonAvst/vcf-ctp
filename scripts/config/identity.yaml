@@ -1,0 +1,48 @@
+# identity.yaml — settings of the identity module (solve_identities.py).
+#
+# Kept apart from params.yaml on purpose: params.yaml is frozen for the
+# tracking run (its hash is in every session's run_info.json), while these
+# settings are tuned freely — a re-run of solve_identities.py takes minutes
+# and needs only the session summaries. Every run copies this file into its
+# run folder, so each result records the settings that made it.
+
+stitching:
+  # Joins one cow's track fragments within a camera, including across two
+  # consecutive video files. Two kinds of link:
+  #   short   the tracker dropped her for a few seconds (as tracklet_stitch.py,
+  #           calibrated on the June 16 sessions)
+  #   still   she stayed in place and was re-detected after a longer gap —
+  #           common for lying cows; needs the same spot AND the same look
+  max_overlap_s: 1.0        # a new track may start this long before the old one ends (hand-over)
+  short_max_gap_s: 8.5
+  short_max_dist: 0.5       # end→start distance, in box sizes (sqrt(w·h))
+  short_dist_per_s: 0.05    # + this many box sizes per second of gap
+  still_max_gap_s: 120.0
+  still_max_dist: 0.25
+  still_min_cos: 0.85       # appearance needed for a 'still' link...
+  still_no_cos_max_dist: 0.10   # ...unless the spot matches this closely (a track too short for an
+                            #   embedding). Real summaries, 30 Jun: same-spot re-detections ≤ 0.1 box
+                            #   apart look alike (cos ≥ 0.85) ~90% of the time, at any gap up to 2 min
+  max_size_ratio: 1.5       # larger / smaller box size at the two ends
+  ambiguity_margin: 0.15    # skip a link if a rival for the same end or start costs within this
+                            #   (a rival = an alternative track that overlaps in time, not a later fragment)
+  gap_cost_per_s: 0.01      # link cost = distance (box sizes) + this × gap (s)
+  veto_cos: 0.70            # never link two tracks whose embeddings are less alike than this
+  min_eff_frames_for_cos: 10.0   # a track's embedding counts only with this many effective frames
+
+noise_filter:
+  # Applied to stitched chains, after stitching (fragments can still join first).
+  min_duration_s: 2.0
+  min_rows: 8               # raw_tracks rows (save_every 3: ~25 detected frames)
+
+constraints:
+  # What can never be the same cow.
+  same_camera_max_overlap_s: 1.0     # two chains on one camera overlapping longer than this
+  duplicate_iou: 0.5                 # ...unless their boxes overlap this much (two boxes on one cow)
+  duplicate_share: 0.5               #    in at least this share of the shared seconds
+  max_speed_body_per_s: 1.0          # within a camera: end→start distance (box sizes) must be
+  max_speed_base: 1.0                #    ≤ base + speed × gap, else not the same cow
+  camera_clock_tolerance_s: 60.0     # cameras' clocks may disagree by this much
+  min_zone_share: 0.5                # cross-camera: overlapping chains may be the same cow only if both
+                                     #   spend this share of the overlap in their shared zone
+  transit_s: {}                      # minimum walking time between cameras, e.g. {"רפת 26|רפת 33": 120}

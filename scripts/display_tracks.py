@@ -753,6 +753,8 @@ button.active { background:#a6e3a1; color:#1e1e2e; }
         <button onclick="clearLabel()">✖ Remove label</button>
         <span id="lbMsg"></span>
       </div>
+      <div class="lbRow">Go to track <input id="goTid" placeholder="temp_id" style="width:90px;background:#313244;color:#cdd6f4;border:1px solid #45475a;border-radius:4px;padding:3px 6px">
+        <button onclick="goTrack()">Go</button></div>
       <details open><summary>Longest unlabelled tracks</summary><div id="lbLong"></div></details>
       <details><summary>Labelled in this session</summary><div id="lbDone"></div></details>
     </div>
@@ -855,6 +857,14 @@ document.getElementById('cowInput').addEventListener('keydown', e=>{ if (e.key =
 function seekTrack(tid){
   post('/api/seek', {temp_id: tid}).then(res=>{ if (res.ok) { showSelected(res.track); msg('jumped to the start of t'+tid); } });
 }
+function goTrack(){
+  const v = document.getElementById('goTid').value.trim().replace(/^t/, '');
+  if (!/^\d+$/.test(v)) { msg('track id must be a number', true); return; }
+  post('/api/seek', {temp_id: parseInt(v)}).then(res=>{
+    if (res.ok) { showSelected(res.track); msg('jumped to the start of t'+v); } else { msg(res.why, true); }
+  });
+}
+document.getElementById('goTid').addEventListener('keydown', e=>{ if (e.key === 'Enter') goTrack(); });
 function refreshLabels(){
   fetch('/api/labels').then(r=>r.json()).then(d=>{
     if (!d.available) return;
