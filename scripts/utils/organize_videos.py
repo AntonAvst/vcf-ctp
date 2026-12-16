@@ -43,6 +43,7 @@ import io
 import json
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -147,13 +148,39 @@ def drive_size(rel: str) -> int | None:
     return listing.get(name, -1)
 
 
+_procs: set = set()
+_procs_lock = threading.Lock()
+
+
+def kill_transfers() -> None:
+    """Stop every running rclone transfer (on Ctrl+C / kill)."""
+    with _procs_lock:
+        procs = list(_procs)
+    for p in procs:
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+
 def rclone_copyto(src: str, dst: str, timeout: int) -> tuple[bool, str]:
     try:
-        r = subprocess.run(["rclone", "copyto", "--retries", "5", "--low-level-retries", "20",
-                            src, dst], capture_output=True, text=True, timeout=timeout)
+        p = subprocess.Popen(["rclone", "copyto", "--retries", "5", "--low-level-retries", "20",
+                              src, dst], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     except Exception as e:
         return False, str(e)
-    return r.returncode == 0, (r.stderr or "").strip()[-300:]
+    with _procs_lock:
+        _procs.add(p)
+    try:
+        _, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        _, err = p.communicate()
+        return False, f"timed out after {timeout} s"
+    finally:
+        with _procs_lock:
+            _procs.discard(p)
+    return p.returncode == 0, (err or "").strip()[-300:]
 
 
 def _timeout(size: int) -> int:
@@ -202,6 +229,7 @@ class Organizer:
         self.videos_rel = f"{self.folder}/{VIDEOS_REL}"
         self.batch_zips = Path(args.batch_staging).expanduser() / "zips"
         self._index_rows: list[dict] = []
+        self.abort = threading.Event()      # Ctrl+C: stop the prefetch download too
 
     # ── zips ─────────────────────────────────────────────────────────────────
     def refresh(self) -> list[str]:
@@ -245,6 +273,8 @@ class Organizer:
             return False
         part = dest.with_name(dest.name + ".part")
         for attempt in range(1, 4):
+            if self.abort.is_set():
+                return False
             t0 = time.time()
             self.log(f"  downloading {z['name']} ({fmt_gb(z['size'])}), attempt {attempt}/3")
             ok, err = rclone_copyto(f"{_root()}/{key}", str(part), _timeout(z["size"]))
@@ -253,9 +283,12 @@ class Organizer:
                 dt = max(time.time() - t0, 1e-6)
                 self.log(f"  downloaded {z['name']} in {dt / 60:.0f} min ({z['size'] / dt / 1e6:.1f} MB/s)")
                 return True
-            self.log(f"  download of {z['name']} failed: {err}")
             part.unlink(missing_ok=True)
-            time.sleep(30 * attempt)
+            if self.abort.is_set():
+                return False
+            self.log(f"  download of {z['name']} failed: {err}")
+            if self.abort.wait(30 * attempt):
+                return False
         return False
 
     # ── one zip ──────────────────────────────────────────────────────────────
@@ -387,6 +420,7 @@ class Organizer:
         failed = 0
         prefetch: tuple[str, threading.Thread, list] | None = None
         try:
+          try:
             for i, key in enumerate(keys):
                 if self.stop_file.exists():
                     self.log("STOP file found — stopping")
@@ -428,14 +462,26 @@ class Organizer:
                     self.log(f"  {z['name']}: done — deleted the local zip (Drive copy kept)")
                 if status == "stopped":
                     break
+          except KeyboardInterrupt:
+            self.abort.set()
+            kill_transfers()
+            self.log("Ctrl+C — stopped. Finished videos are saved; run the same command to resume "
+                     "(a half-uploaded video is redone).")
+            failed = -1
         finally:
+            self.abort.set()
             if prefetch:
                 prefetch[1].join()
-            self.write_index()
+            try:
+                self.write_index()
+            except KeyboardInterrupt:
+                pass
         done = sum(z["status"] == "done" for z in self.state.zips.values())
         self.log(f"Run ended: {done}/{len(self.state.zips)} zips organized, "
                  f"{sum(v['status'] == 'uploaded' for v in self.state.videos.values())} videos on Drive"
-                 + (f", {failed} zip(s) failed — run again to retry" if failed else ""))
+                 + (f", {failed} zip(s) failed — run again to retry" if failed > 0 else ""))
+        if failed < 0:
+            return 130
         return 0 if failed == 0 else 1
 
     def plan(self) -> int:
@@ -494,6 +540,10 @@ def main() -> int:
                        help="don't download the next zip while uploading the current one")
     args = ap.parse_args()
     config.init()
+    # drive_manager (imported via batch_runner) catches Ctrl+C to finish a file first;
+    # here Ctrl+C should stop at once, so restore the default and treat SIGTERM the same
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     org = Organizer(args)
     return {"run": org.run, "plan": org.plan, "index": org.show_index}[args.cmd]()
 
