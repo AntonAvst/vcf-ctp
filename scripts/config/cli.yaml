@@ -48,6 +48,8 @@ display_tracks:
   kp_index_scale: 0.45
   kp_index_thickness: 1
   kp_index_offset: 6
+  group_list_pattern: daily_status_*.csv   # daily group lists in storage.collar_folder; a cow id
+                                          # not in that day's list gets a warning when saving a label
 
 metrics_export:
   out: ../metrics/metrics.json

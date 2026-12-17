@@ -20,6 +20,7 @@ push() merges before writing.
 Usage:
     python3 identity_labels.py                  # every session's labels on Drive, summarised
     python3 identity_labels.py --session SID    # one session's current labels
+    python3 identity_labels.py --check          # labels whose cow is not in the group that day
 """
 
 from __future__ import annotations
@@ -223,15 +224,68 @@ def load_all_from_drive(log=print) -> list[dict] | None:
     return rows
 
 
+def session_days(session_id: str) -> list:
+    """Calendar days a session covers, from the _S<stamp>_E<stamp> in its id."""
+    import re
+    out = []
+    for tag in ("S", "E"):
+        m = re.search(rf"_{tag}(\d{{8}})", session_id)
+        if m:
+            try:
+                out.append(datetime.strptime(m.group(1), "%Y%m%d").date())
+            except ValueError:
+                pass
+    return list(dict.fromkeys(out))
+
+
+def check_against_group(rows: list[dict], log=print) -> int:
+    """Print every current label whose cow is not in the group on the session's
+    day(s). Returns how many were found (-1 if there is no group list)."""
+    import config
+    import group_list
+    gl = group_list.load(pattern=config.cli().display_tracks.group_list_pattern, log=log)
+    if gl is None:
+        return -1
+    by_session: dict[str, list[dict]] = {}
+    for r in rows:
+        by_session.setdefault(r["session_id"], []).append(r)
+    n_off = n_unknown = 0
+    for sid in sorted(by_session):
+        days = session_days(sid)
+        for t, r in sorted(current(by_session[sid]).items()):
+            res = gl.check(int(r["cow_id"]), days)
+            if res["status"] == "off_list":
+                n_off += 1
+                print(f"  ⚠ {sid}  t{t}: {res['message']}")
+            elif res["status"] == "unknown":
+                n_unknown += 1
+    print(f"  {n_off} label(s) with a cow not in {gl.name} that day"
+          + (f"; {n_unknown} not checked (day not in the group list)" if n_unknown else ""))
+    return n_off
+
+
 def main() -> int:
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import config
     ap = argparse.ArgumentParser(description="Show the hand labels on Drive.")
     ap.add_argument("--session", help="one session's current labels")
+    ap.add_argument("--check", action="store_true",
+                    help="list labels whose cow is not in the group on that day (likely typos)")
     ap.add_argument("--params", default=None)
     args = ap.parse_args()
     config.init(args.params)
+    if args.check:
+        if args.session:
+            sl = SessionLabels(args.session)
+            sl.pull()
+            rows = sl.rows
+        else:
+            rows = load_all_from_drive()
+            if rows is None:
+                return 1
+        n = check_against_group(rows)
+        return 1 if n < 0 else (2 if n else 0)
     if args.session:
         sl = SessionLabels(args.session)
         sl.pull()

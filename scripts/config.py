@@ -409,6 +409,7 @@ class DisplayTracksCli:
     kp_index_scale: float
     kp_index_thickness: int
     kp_index_offset: int
+    group_list_pattern: str
 
 
 @dataclass(frozen=True)

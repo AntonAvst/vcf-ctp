@@ -41,6 +41,7 @@ import config
 import identity_record
 import batch_videos
 import identity_labels
+import group_list
 try:
     import cross_camera
 except Exception as _e:
@@ -162,6 +163,7 @@ LABELS = None          # identity_labels.SessionLabels (set in main)
 HAND_LABELS = {}       # temp_id → cow_id, mirrors LABELS.current()
 TRACK_INFO = {}        # temp_id → (first frame, last frame, rows)
 SESSION_START = None   # datetime of frame 0
+GROUP_LIST = None      # group_list.GroupList: the day's cows, to catch mistyped cow ids
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -719,6 +721,10 @@ button.active { background:#a6e3a1; color:#1e1e2e; }
 #cowInput:focus { outline:1px solid #f9e2af; }
 #lbMsg { font-size:12px; color:#a6e3a1; }
 #lbMsg.err { color:#f38ba8; }
+#lbMsg.warn { color:#fab387; }
+#lbMsg button { padding:1px 8px; font-size:12px; margin-left:4px; }
+#lbGroup { font-size:12px; color:#6c7086; margin-bottom:4px; }
+.offList { color:#fab387; }
 #labelBox summary { cursor:pointer; color:#89b4fa; margin:4px 0; }
 .lbRow { display:flex; gap:8px; align-items:center; padding:2px 0; font-family:monospace; font-size:12px; }
 .lbRow button { padding:2px 10px; font-size:12px; }
@@ -745,6 +751,7 @@ button.active { background:#a6e3a1; color:#1e1e2e; }
     </div>
     <div id="labelBox" style="display:none">
       <div class="lbTitle">Label tracks <span id="lbCount"></span><span id="lbSync"></span></div>
+      <div id="lbGroup"></div>
       <div id="lbSel">Click a cow in the video to select its track (playback pauses).</div>
       <div id="lbForm" style="display:none">
         <input id="cowInput" list="cowList" placeholder="cow id" inputmode="numeric" autocomplete="off">
@@ -833,16 +840,36 @@ function showSelected(t){
   if (t.temp_id !== selTid) { inp.value = t.cow_id != null ? t.cow_id : ''; }
   selTid = t.temp_id;
   sel.innerHTML = `<b>Selected:</b> ${t.rows !== undefined ? trackLine(t) : 't'+t.temp_id}` +
-                  (t.cow_id != null ? ` — <b style="color:#a6e3a1">cow ${t.cow_id}</b>` : ' — not labelled');
+                  (t.cow_id != null ? ` — <b style="color:#a6e3a1">cow ${t.cow_id}</b>` : ' — not labelled') +
+                  (t.off_list ? `<div class="offList">⚠ ${t.off_list}</div>` : '');
   form.style.display = 'flex';
 }
-function saveLabel(){
+// A cow id not in the group that day is held back once: Save again (or Enter)
+// with the same id keeps it; a suggested id saves straight away.
+let offListPending = null;     // "tid:cow" waiting for a second Save
+function saveLabel(cowId){
   if (selTid === null) return;
-  const v = document.getElementById('cowInput').value.trim();
+  const inp = document.getElementById('cowInput');
+  if (cowId !== undefined) inp.value = cowId;
+  const v = inp.value.trim();
   if (!/^\d+$/.test(v)) { msg('cow id must be a number', true); return; }
-  post('/api/label', {temp_id: selTid, cow_id: v}).then(res=>{
+  const key = `${selTid}:${v}`;
+  post('/api/label', {temp_id: selTid, cow_id: v, confirm_off_list: offListPending === key}).then(res=>{
+    if (res.off_list) {
+      offListPending = key;
+      const m = document.getElementById('lbMsg'); m.className = 'warn';
+      m.textContent = `⚠ ${res.why} `;
+      (res.suggestions || []).forEach(c=>{
+        const b = document.createElement('button'); b.textContent = `use ${c}`;
+        b.onclick = ()=>saveLabel(String(c)); m.appendChild(b);
+      });
+      m.appendChild(document.createTextNode(` — or Save again to keep ${v}`));
+      inp.focus(); return;
+    }
+    offListPending = null;
     if (!res.ok) { msg(res.why, true); return; }
-    msg(`saved: t${selTid} → cow ${v}`); showSelected(res.track); refreshLabels();
+    msg(`saved: t${selTid} → cow ${v}` + (res.track && res.track.off_list ? ' (not in the group list)' : ''));
+    showSelected(res.track); refreshLabels();
   });
 }
 function clearLabel(){
@@ -854,6 +881,7 @@ function clearLabel(){
   });
 }
 document.getElementById('cowInput').addEventListener('keydown', e=>{ if (e.key === 'Enter') saveLabel(); });
+document.getElementById('cowInput').addEventListener('input', ()=>{ offListPending = null; });
 function seekTrack(tid){
   post('/api/seek', {temp_id: tid}).then(res=>{ if (res.ok) { showSelected(res.track); msg('jumped to the start of t'+tid); } });
 }
@@ -874,7 +902,9 @@ function refreshLabels(){
     sync.className = d.unpushed ? 'warn' : '';
     const dl = document.getElementById('cowList'); dl.innerHTML = '';
     d.known_cows.forEach(c=>{ const o=document.createElement('option'); o.value=c; dl.appendChild(o); });
-    const row = t => `<div class="lbRow${t.temp_id===selTid?' sel':''}"><button onclick="seekTrack(${t.temp_id})">Go</button>${trackLine(t)}${t.cow_id!=null?' → cow '+t.cow_id:''}</div>`;
+    const row = t => `<div class="lbRow${t.temp_id===selTid?' sel':''}"><button onclick="seekTrack(${t.temp_id})">Go</button>${trackLine(t)}${t.cow_id!=null?' → cow '+t.cow_id:''}${t.off_list?` <span class="offList" title="${t.off_list}">⚠ not in group</span>`:''}</div>`;
+    document.getElementById('lbGroup').innerHTML = d.group_note ? d.group_note :
+      (d.n_off_list ? `<span class="offList">⚠ ${d.n_off_list} label(s) with a cow not in the group that day — see "Labelled in this session"</span>` : '');
     document.getElementById('lbLong').innerHTML = d.longest_unlabelled.map(row).join('') || '<i>none</i>';
     document.getElementById('lbDone').innerHTML = d.labelled.filter(t=>t.rows!==undefined).map(row).join('') || '<i>none yet</i>';
     if (d.selected && d.selected.temp_id === selTid) showSelected(d.selected);
@@ -990,9 +1020,38 @@ def _track_info(tid):
     start = (SESSION_START + timedelta(seconds=f0 / fps)).strftime("%H:%M:%S") \
         if SESSION_START else f"frame {f0}"
     cow = HAND_LABELS.get(int(tid))
+    off = None
+    if cow is not None and GROUP_LIST is not None:
+        chk = GROUP_LIST.check(cow, _track_days(tid))
+        off = chk["message"] if chk["status"] == "off_list" else None
     return {"temp_id": int(tid), "first_frame": f0, "last_frame": f1, "rows": n,
             "start": start, "duration_s": (f1 - f0) / fps, "duration": _fmt_dur((f1 - f0) / fps),
-            "cow_id": cow}
+            "cow_id": cow, "off_list": off}
+
+
+def _frame_day(fi):
+    """Calendar day of a frame (None without a session start time)."""
+    if SESSION_START is None or fi is None:
+        return None
+    with _shown_lock:
+        fps = _shown["fps"] or 25.0
+    return (SESSION_START + timedelta(seconds=int(fi) / fps)).date()
+
+
+def _track_days(tid):
+    f0, f1, _ = TRACK_INFO.get(int(tid), (None, None, 0))
+    return [d for d in (_frame_day(f0), _frame_day(f1)) if d is not None]
+
+
+def _session_cows():
+    """Cows on the group list on any day this session covers (None if unknown)."""
+    if GROUP_LIST is None or SESSION_START is None or not TRACK_INFO:
+        return None
+    days = {_frame_day(min(f0 for f0, _, _ in TRACK_INFO.values())),
+            _frame_day(max(f1 for _, f1, _ in TRACK_INFO.values()))}
+    lists = [GROUP_LIST.cows_on(d) for d in days if d is not None]
+    lists = [c for c in lists if c]
+    return set().union(*lists) if lists else None
 
 
 @app.route("/api/pick", methods=["POST"])
@@ -1037,7 +1096,17 @@ def api_label():
         raw = str(body.get("cow_id", "")).strip()
         if not raw.isdigit():
             return jsonify({"ok": False, "why": "cow id must be a number"})
-        LABELS.set(tid, int(raw), frame_index=fi, note=str(body.get("note", ""))[:200])
+        note = str(body.get("note", ""))[:200]
+        # typo check: is this cow in the group on the day of the frame on screen?
+        if GROUP_LIST is not None:
+            days = [d for d in [_frame_day(fi)] + _track_days(tid) if d is not None]
+            chk = GROUP_LIST.check(int(raw), days)
+            if chk["status"] == "off_list":
+                if not body.get("confirm_off_list"):
+                    return jsonify({"ok": False, "off_list": True, "why": chk["message"],
+                                    "suggestions": chk["suggestions"]})
+                note = ("not on group list, kept by labeller; " + note).strip("; ")[:200]
+        LABELS.set(tid, int(raw), frame_index=fi, note=note)
         HAND_LABELS[tid] = int(raw)
     STATE.select(tid)
     LABELS.push_async()
@@ -1058,7 +1127,11 @@ def api_labels():
         "selected": _track_info(sel) if sel is not None else None,
         "unpushed": bool(LABELS and LABELS.unpushed),
         "push_error": LABELS.last_push_error if LABELS else None,
-        "known_cows": sorted(set(SENSOR_AIDS) | {c for _, c in labelled}),
+        "known_cows": sorted((_session_cows() or set(SENSOR_AIDS)) | {c for _, c in labelled}),
+        "n_off_list": sum(1 for t, c in labelled
+                          if (_track_info(t) or {}).get("off_list")),
+        "group_note": (None if _session_cows() is not None else
+                       "cow ids not checked: no group list for this session's day(s)"),
     })
 
 
@@ -1443,7 +1516,7 @@ def parse_args():
 # Main
 # ═══════════════════════════════════════════════════════════════════════════════
 def main():
-    global SENSOR_DATA, SENSOR_AIDS, SESSION_ID, LABELS, TRACK_INFO, SESSION_START
+    global SENSOR_DATA, SENSOR_AIDS, SESSION_ID, LABELS, TRACK_INFO, SESSION_START, GROUP_LIST
     args = parse_args()
     cache = Path(args.cache).expanduser()
 
@@ -1578,6 +1651,16 @@ def main():
         if LABELS.unpushed:
             LABELS.push_async()
         HAND_LABELS.update(LABELS.current())
+        try:
+            GROUP_LIST = group_list.load(cache, args.group_list_pattern, log=log)
+        except Exception as e:
+            GROUP_LIST = None
+            log(f"WARNING: group list unavailable, cow ids won't be checked: {e}")
+        if GROUP_LIST is not None and SESSION_START is not None:
+            off = {t: c for t, c in HAND_LABELS.items()
+                   if GROUP_LIST.check(c, _track_days(t))["status"] == "off_list"}
+            for t, c in sorted(off.items()):
+                log(f"  ⚠ t{t} is labelled cow {c}, who is not in {GROUP_LIST.name} that day")
         log(f"Labeling on: {len(TRACK_INFO)} tracks, {len(HAND_LABELS)} hand-labelled — "
             f"click a cow in the browser to label its track")
     except Exception as e:
