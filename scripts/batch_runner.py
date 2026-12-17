@@ -55,6 +55,26 @@ zip on disk). A video already tracked from a zip is skipped; one still pending
 from a zip is taken over by its date folder. A failed download puts the video
 back in the queue for a retry after a back-off (15 min, 30 min, ... ≤ 1 h).
 Run it inside tmux (and with `nice -n 10` to keep the laptop responsive).
+
+Several machines (--drive-videos only): runners on different machines share
+a queue on Drive (DRIVE_ROOT/batch_queue/), so no video is tracked twice.
+    - Each machine works in its own date folder: it takes a folder no live
+      machine owns and stays out of the others' folders.
+    - Override: --share-folders [DATES] also lets it take videos in folders
+      another machine owns (never a video that machine is tracking).
+    - Every machine needs its own name: --machine NAME (default: host name;
+      give one on Colab/Kaggle). A second runner under a live name is refused.
+    - At start a runner compares its params.yaml and model files with the
+      reference on Drive (set by the first runner) and refuses on a mismatch.
+    - A machine that stops cleanly (STOP, Ctrl+C, finished) gives its folders
+      back; one that dies (Colab cut off) loses them after 2 h without a
+      heartbeat, or at once with:   python3 batch_runner.py release NAME
+    - python3 batch_runner.py board      # who works where
+    - --solo: no shared queue (only when no other machine is tracking).
+    - Restart the laptop's runner on this version BEFORE starting another
+      machine: it publishes "done" markers for the videos it tracked earlier.
+Logs: processing_log_<machine>.csv / upload_log_<machine>.csv on Drive (one
+per machine; metrics_export.py reads them all plus the older shared files).
 """
 
 from __future__ import annotations
@@ -80,6 +100,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import config                                   # noqa: E402
 import drive_manager as dmod                    # noqa: E402  (reads cli.yaml storage:)
+from session_ids import make_session_id         # noqa: E402  (no torch: cheap to import)
 
 VIDEO_EXTENSIONS = {".mp4", ".ts", ".avi", ".mov", ".mkv"}
 STATE_VERSION = 1
@@ -449,6 +470,276 @@ def verify_on_drive(name: str, sid: str, outdir: Path, uploads: list, log: Log,
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Shared queue on Drive — several machines tracking the same date folders
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# DRIVE_ROOT/batch_queue/
+#     machines/<machine>.json            heartbeat, rewritten every HEARTBEAT_EVERY_S
+#     folders/<date>__<machine>.json     "<machine> works in this date folder"
+#     videos/<session_id>__<machine>.json  "<machine> is tracking this video"
+#     done/<session_id>__<machine>.json  "<machine> finished it, outputs verified on Drive"
+#
+# Every machine writes only files with its own name in them, so no two
+# machines ever write the same Drive file (Drive would keep both copies under
+# one name). A claim belongs to the machine with the OLDEST claim file among
+# live machines (heartbeat younger than STALE_AFTER_S); a machine writes its
+# claim, waits CLAIM_SETTLE_S, lists again and withdraws if someone was first.
+#
+# Rules: a machine takes a date folder nobody (alive) owns and works only
+# there; with --share-folders it may also take videos in a folder another
+# machine owns — but never a video another live machine has claimed, and
+# never a video with a done marker. A machine that stops cleanly removes its
+# claims; one that dies loses them once its heartbeat is STALE_AFTER_S old
+# (or at once with `batch_runner.py release <machine>`).
+
+BOARD_DIR = "batch_queue"
+HEARTBEAT_EVERY_S = int(os.environ.get("BATCH_HEARTBEAT_S", 600))
+STALE_AFTER_S = int(os.environ.get("BATCH_STALE_S", 7200))
+CLAIM_SETTLE_S = float(os.environ.get("BATCH_SETTLE_S", 20))
+BOARD_CACHE_S = float(os.environ.get("BATCH_BOARD_CACHE_S", 60))
+
+
+class Board:
+    def __init__(self, machine: str, log: Log, info: dict):
+        self.me = machine
+        self.log = log
+        self.info = info                 # written into the heartbeat (dates, share, host, ...)
+        self.instance = f"{os.uname().nodename}:{os.getpid()}:{int(time.time())}"
+        self._snap = None
+        self._snap_t = 0.0
+        self._hb_stop = threading.Event()
+        self._hb_thread = None
+        self.running: list[str] = []      # names shown in the heartbeat (main thread updates)
+
+    # ── rclone primitives ────────────────────────────────────────────────────
+    def _remote(self, rel: str = "") -> str:
+        return f"{dmod.DRIVE_ROOT}/{BOARD_DIR}/{rel}"
+
+    def put(self, rel: str, data: dict) -> bool:
+        try:
+            r = subprocess.run(["rclone", "rcat", "--retries", "3", self._remote(rel)],
+                               input=json.dumps(data, ensure_ascii=False), capture_output=True,
+                               text=True, timeout=120)
+        except Exception as e:
+            self.log(f"  shared queue: could not write {rel}: {e}")
+            return False
+        if r.returncode != 0:
+            self.log(f"  shared queue: could not write {rel}: {(r.stderr or '').strip()[-200:]}")
+        return r.returncode == 0
+
+    def delete(self, rel: str) -> bool:
+        try:
+            r = subprocess.run(["rclone", "deletefile", self._remote(rel)],
+                               capture_output=True, text=True, timeout=120)
+        except Exception:
+            return False
+        return r.returncode == 0 or "not found" in (r.stderr or "").lower()
+
+    def read(self, rel: str) -> dict | None:
+        try:
+            r = subprocess.run(["rclone", "cat", self._remote(rel)],
+                               capture_output=True, text=True, timeout=60)
+            return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+        except Exception:
+            return None
+
+    def snapshot(self, max_age: float | None = BOARD_CACHE_S) -> dict | None:
+        """The whole board in one listing; None if Drive can't be listed.
+        max_age: reuse a listing at most this old (None = always list)."""
+        if max_age is not None and self._snap is not None and time.time() - self._snap_t < max_age:
+            return self._snap
+        try:
+            r = subprocess.run(["rclone", "lsf", "-R", "--files-only", "--format", "tp",
+                                "--separator", "|", self._remote()],
+                               capture_output=True, text=True, timeout=180)
+        except Exception:
+            return None
+        if r.returncode != 0:
+            if "not found" not in (r.stderr or "").lower():
+                return None
+            r.stdout = ""                                    # no board yet
+        now = time.time()
+        snap = {"machines": {}, "folders": {}, "videos": {}, "done": {}, "t": now}
+        for line in r.stdout.splitlines():
+            ts, _, rel = line.strip().partition("|")
+            try:
+                t = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").timestamp()
+            except ValueError:
+                continue
+            kind, _, fname = rel.partition("/")
+            stem = fname[:-5] if fname.endswith(".json") else fname
+            if kind == "machines":
+                snap["machines"][stem] = t
+                continue
+            key, sep, machine = stem.rpartition("__")
+            if not sep:
+                continue
+            if kind == "done":
+                snap["done"][key] = machine
+            elif kind in ("folders", "videos"):
+                snap[kind].setdefault(key, []).append((t, machine))
+        snap["alive"] = {m for m, t in snap["machines"].items() if now - t < STALE_AFTER_S}
+        snap["alive"].add(self.me)
+        self._snap, self._snap_t = snap, now
+        return snap
+
+    @staticmethod
+    def owner(claims: list | None, alive: set) -> str | None:
+        live = sorted((t, m) for t, m in (claims or []) if m in alive)
+        return live[0][1] if live else None
+
+    def claim(self, kind: str, key: str) -> bool:
+        """Claim a folder or video; True if this machine holds it afterwards."""
+        snap = self.snapshot(max_age=None)
+        if snap is None:
+            return False
+        cur = self.owner(snap[kind].get(key), snap["alive"])
+        if cur == self.me:
+            return True
+        if cur is not None:
+            return False
+        if not self.put(f"{kind}/{key}__{self.me}.json",
+                        {"machine": self.me, "claimed": now_iso(), "instance": self.instance}):
+            return False
+        time.sleep(CLAIM_SETTLE_S)                 # let a simultaneous claim show up
+        snap = self.snapshot(max_age=None)
+        if snap is not None and self.owner(snap[kind].get(key), snap["alive"]) == self.me:
+            return True
+        self.delete(f"{kind}/{key}__{self.me}.json")
+        return False
+
+    def release(self, kind: str, key: str) -> None:
+        self.delete(f"{kind}/{key}__{self.me}.json")
+        self._snap = None
+
+    def mark_done(self, sid: str, video: str) -> bool:
+        ok = self.put(f"done/{sid}__{self.me}.json",
+                      {"machine": self.me, "video": video, "finished": now_iso()})
+        self._snap = None
+        return ok
+
+    def mark_done_many(self, items: list[tuple[str, str]]) -> int:
+        """Done markers for videos finished before the shared queue existed
+        (one rclone call for all of them)."""
+        if not items:
+            return 0
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            for sid, video in items:
+                Path(td, f"{sid}__{self.me}.json").write_text(json.dumps(
+                    {"machine": self.me, "video": video, "finished": "before shared queue"},
+                    ensure_ascii=False))
+            r = subprocess.run(["rclone", "copy", td, self._remote("done")],
+                               capture_output=True, text=True, timeout=600)
+        self._snap = None
+        return len(items) if r.returncode == 0 else 0
+
+    # ── heartbeat ────────────────────────────────────────────────────────────
+    def beat(self) -> bool:
+        return self.put(f"machines/{self.me}.json",
+                        dict(self.info, machine=self.me, instance=self.instance,
+                             last_beat=now_iso(), running=list(self.running)))
+
+    def start_heartbeat(self) -> None:
+        def loop():
+            while not self._hb_stop.wait(HEARTBEAT_EVERY_S):
+                if not self.beat():
+                    self.log("  shared queue: heartbeat not written (Drive unreachable?) — "
+                             f"claims lapse after {STALE_AFTER_S // 3600} h without one")
+        self._hb_thread = threading.Thread(target=loop, daemon=True)
+        self._hb_thread.start()
+
+    def other_instance_alive(self) -> dict | None:
+        """The heartbeat of ANOTHER runner using this machine name, if it is
+        alive — two machines under one name would take each other's claims."""
+        snap = self.snapshot(max_age=None)
+        if snap is None or self.me not in snap["machines"]:
+            return None
+        if time.time() - snap["machines"][self.me] >= STALE_AFTER_S:
+            return None
+        hb = self.read(f"machines/{self.me}.json") or {}
+        same_place = (hb.get("host") == self.info.get("host")
+                      and hb.get("staging") == self.info.get("staging"))
+        return None if same_place else hb
+
+    def leave(self) -> None:
+        """Clean exit: drop every claim of this machine and its heartbeat."""
+        self._hb_stop.set()
+        snap = self.snapshot(max_age=None) or {"folders": {}, "videos": {}}
+        for kind in ("videos", "folders"):
+            for key, claims in snap[kind].items():
+                if any(m == self.me for _, m in claims):
+                    self.delete(f"{kind}/{key}__{self.me}.json")
+        self.delete(f"machines/{self.me}.json")
+
+
+def pipeline_fingerprint() -> dict:
+    """Hashes of what makes outputs comparable between machines: params.yaml
+    and the three model files it names (same short sha256 as run_info.json)."""
+    import hashlib
+    P = config.params()
+    fp = {"params_sha": config.params_snapshot()[1]}
+    for label, rel in (("detector", P.models.detector), ("pose", P.models.pose),
+                       ("embedder_proj", P.models.embedder_proj)):
+        if not rel:
+            fp[label] = None
+            continue
+        path = config.resolve_path(rel)
+        if not path.is_file():
+            fp[label] = f"MISSING {path}"
+            continue
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        fp[label] = h.hexdigest()[:16]
+    return fp
+
+
+def release_machine(machine: str, log: Log) -> int:
+    """Remove every claim and the heartbeat of `machine` (one that died)."""
+    b = Board(machine, log, {})
+    snap = b.snapshot(max_age=None)
+    if snap is None:
+        raise SystemExit("Drive could not be listed — nothing released")
+    n = 0
+    for kind in ("videos", "folders"):
+        for key, claims in snap[kind].items():
+            if any(m == machine for _, m in claims):
+                n += b.delete(f"{kind}/{key}__{machine}.json")
+    b.delete(f"machines/{machine}.json")
+    return n
+
+
+def print_board(log: Log, me: str | None = None) -> None:
+    b = Board(me or dmod.machine_name(), log, {})
+    snap = b.snapshot(max_age=None)
+    print("─" * 76)
+    if snap is None:
+        print("  Shared queue: Drive could not be listed")
+        print("─" * 76)
+        return
+    alive = {m for m, t in snap["machines"].items() if time.time() - t < STALE_AFTER_S}
+    print(f"  Shared queue on Drive ({BOARD_DIR}/) — this machine: {b.me}")
+    if not snap["machines"]:
+        print("    no machines")
+    for m, t in sorted(snap["machines"].items()):
+        age = time.time() - t
+        state = "alive" if m in alive else "STALE (claims ignored; `release` to clear)"
+        print(f"    {m:<24} last heartbeat {fmt_h(age)} ago  {state}")
+    owners = {k: Board.owner(v, alive) for k, v in snap["folders"].items()}
+    for k in sorted(owners):
+        if owners[k]:
+            print(f"    folder {k}: {owners[k]}")
+    vids = {k: Board.owner(v, alive) for k, v in snap["videos"].items()}
+    for k in sorted(vids):
+        if vids[k]:
+            print(f"    tracking {k}: {vids[k]}")
+    print(f"  Done markers: {len(snap['done'])} video(s)")
+    print("─" * 76)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # The runner
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -471,6 +762,9 @@ class Runner:
         self.host_path = Path(host) if host and Path(host).exists() else None
         self._workers = 1
         self._waiting_msg = None
+        self.board: Board | None = None    # shared queue (run --drive-videos without --solo)
+        self.my_folders: set[str] = set()  # date folders this machine has claimed
+        self._sids: dict[str, str] = {}
         try:
             self.params_sha = config.params_snapshot()[1]
         except Exception:
@@ -867,6 +1161,19 @@ class Runner:
             v.pop("download_failures", None)
         v["status"] = status
         v["finished"] = now_iso()
+        if self.board is not None and self.coordinated(v["source"]) and status != "upload_pending":
+            sid = v.get("session_id") or self.sid(name)
+            if status == "done":
+                snap = self.board.snapshot(max_age=None)
+                by = (snap or {}).get("done", {}).get(sid)
+                if by and by != self.board.me:
+                    self.log(f"  WARNING {name}: {by} also tracked this video (this machine had "
+                             f"lost its claim — no heartbeat for {STALE_AFTER_S // 3600} h?); "
+                             f"outputs/{sid}/ on Drive now holds this machine's copy")
+                if not self.board.mark_done(sid, name):
+                    self.log(f"  {name}: done marker not written — another machine may re-track "
+                             f"it; it is retried at the next start")
+            self.board.release("videos", sid)
         if status == "done":
             v.pop("error", None)
             n = len(out.get("verified", {}))
@@ -943,8 +1250,8 @@ class Runner:
 
     # ── scheduling (main thread) ──────────────────────────────────────────────
 
-    def next_video(self, keys: list[str], running: set):
-        """First eligible video, in source order, whose zip is on disk."""
+    def candidates(self, keys: list[str], running: set):
+        """Eligible videos, in source order, whose zip is on disk."""
         for key in keys:
             src = self.state.sources[key]
             if "members" not in src or not self.zip_ready(key):
@@ -952,8 +1259,181 @@ class Runner:
             for name, v in self.own_videos(key):
                 if name not in running and self.eligible(v):
                     member = v["member"]
-                    return key, member, src["members"][member], name
+                    yield key, member, src["members"][member], name
+
+    def next_video(self, keys: list[str], running: set):
+        """First eligible video, ignoring the shared queue."""
+        return next(self.candidates(keys, running), None)
+
+    # ── shared queue (several machines) ───────────────────────────────────────
+
+    def sid(self, name: str) -> str:
+        if name not in self._sids:
+            self._sids[name] = make_session_id(name)
+        return self._sids[name]
+
+    def coordinated(self, key: str) -> bool:
+        return self.board is not None and self.state.sources[key]["kind"] == "drive_dir"
+
+    def shared_ok(self, date: str) -> bool:
+        share = getattr(self.args, "share_folders", None)
+        if share is None:
+            return False
+        dates = expand_dates(share) if share else None
+        return dates is None or date in dates
+
+    def verdict(self, key: str, name: str, snap: dict) -> str:
+        """For a coordinated video: 'mine' (take it, claims may be needed),
+        'done' (finished elsewhere — local state updated), or why not."""
+        sid, date = self.sid(name), self.state.sources[key]["name"]
+        if sid in snap["done"]:
+            v = self.state.videos[name]
+            if v["status"] != "done":
+                by = snap["done"][sid]
+                v.update(status="done", session_id=sid, finished=now_iso(),
+                         done_by=by if by != self.board.me else v.get("done_by"))
+                v.pop("error", None)
+                self.state.save()
+                if by != self.board.me:
+                    self.log(f"  {name}: already tracked by {by} — skipped")
+            return "done"
+        f_owner = Board.owner(snap["folders"].get(date), snap["alive"])
+        if f_owner not in (None, self.board.me) and not self.shared_ok(date):
+            return f"folder {date} belongs to {f_owner}"
+        v_owner = Board.owner(snap["videos"].get(sid), snap["alive"])
+        if v_owner not in (None, self.board.me):
+            return f"being tracked by {v_owner}"
+        return "mine"
+
+    def next_video_for_me(self, keys: list[str], running: set):
+        """The next video this machine may track, with its claims taken.
+        Without a shared queue: simply the next eligible video."""
+        for key, member, m, name in self.candidates(keys, running):
+            if not self.coordinated(key):
+                return key, member, m, name
+            snap = self.board.snapshot()
+            if snap is None:
+                self.waiting("WAITING: Drive can't be listed, so the shared queue can't be "
+                             "checked — no new video starts until it can")
+                return None
+            if self.verdict(key, name, snap) != "mine":
+                continue
+            date, sid = self.state.sources[key]["name"], self.sid(name)
+            if Board.owner(snap["folders"].get(date), snap["alive"]) is None:
+                if not self.board.claim("folders", date):
+                    continue                       # someone took the folder first
+                self.my_folders.add(date)
+                self.log(f"  shared queue: this machine ({self.board.me}) now works in {date}")
+            elif Board.owner(snap["folders"].get(date), snap["alive"]) == self.board.me:
+                self.my_folders.add(date)
+            if not self.board.claim("videos", sid):
+                continue
+            return key, member, m, name
         return None
+
+    def work_left_for_me(self, keys: list[str]) -> tuple[bool, list[str]]:
+        """(any eligible video this machine may still take, reasons the others
+        are left to other machines). Takes no claims."""
+        blocked = []
+        for key, _member, _m, name in self.candidates(keys, set()):
+            if not self.coordinated(key):
+                return True, blocked
+            snap = self.board.snapshot()
+            if snap is None:
+                return True, blocked                 # can't tell: keep waiting
+            why = self.verdict(key, name, snap)
+            if why == "mine":
+                return True, blocked
+            if why != "done":
+                blocked.append(f"{name} ({why})")
+        return False, blocked
+
+    def release_finished_folders(self, keys: list[str], running: set) -> None:
+        for key in keys:
+            if not self.coordinated(key):
+                continue
+            date = self.state.sources[key]["name"]
+            if date not in self.my_folders:
+                continue
+            busy = any(n in running or v["status"] == "upload_pending"
+                       or v.get("retry_after", 0) > time.time()
+                       for n, v in self.own_videos(key))
+            if busy:
+                continue
+            snap = self.board.snapshot()
+            if snap is None:
+                continue
+            if any(self.verdict(key, n, snap) == "mine"
+                   for _k, _mb, _m, n in self.candidates([key], running)):
+                continue
+            self.board.release("folders", date)
+            self.my_folders.discard(date)
+            self.log(f"  shared queue: nothing left for this machine in {date} — folder released")
+
+    def start_board(self) -> None:
+        """Join the shared queue: refuse a second machine using the same name,
+        start the heartbeat, publish done markers for videos finished here
+        before the queue existed."""
+        a = self.args
+        machine = dmod.machine_name()
+        info = {"host": os.uname().nodename, "staging": str(self.staging),
+                "started": now_iso(), "dates": a.dates or "all",
+                "share_folders": a.share_folders, "git": self.git_commit()}
+        self.board = Board(machine, self.log, info)
+        if self.board.snapshot(max_age=None) is None:
+            raise SystemExit("Drive could not be listed — the shared queue needs Drive at start "
+                             "(or run with --solo if this is the only machine tracking)")
+        fp = pipeline_fingerprint()
+        missing = [f"{k}: {v[8:]}" for k, v in fp.items() if isinstance(v, str) and v.startswith("MISSING")]
+        if missing:
+            raise SystemExit("model file(s) not found — copy them from the laptop:\n  "
+                             + "\n  ".join(missing))
+        ref = self.board.read("reference.json")
+        if ref is None:
+            self.board.put("reference.json", dict(fp, machine=machine, set=now_iso(),
+                                                  git=info["git"]))
+            self.log(f"  shared queue: model/settings reference set from this machine "
+                     f"({', '.join(f'{k}={v}' for k, v in fp.items())})")
+        else:
+            diff = [f"{k}: here {fp[k]}, reference {ref.get(k)}" for k in fp if fp[k] != ref.get(k)]
+            if diff:
+                raise SystemExit(
+                    "this machine's models or params.yaml differ from the reference that "
+                    f"{ref.get('machine')} set on {ref.get('set')} — its outputs would not be "
+                    "comparable:\n  " + "\n  ".join(diff) + "\nCopy the frozen files from "
+                    f"{ref.get('machine')} (see FROZEN_v1.txt). Only if the pipeline was changed "
+                    f"on purpose for ALL machines: delete {BOARD_DIR}/reference.json on Drive.")
+        other = self.board.other_instance_alive()
+        if other:
+            raise SystemExit(
+                f"another runner is already using the machine name {machine!r} "
+                f"(host {other.get('host')}, staging {other.get('staging')}, last heartbeat "
+                f"{other.get('last_beat')}). Give this one its own name with --machine NAME; "
+                f"if that runner is really gone: python3 batch_runner.py release {machine}")
+        if not self.board.beat():
+            raise SystemExit("could not write the heartbeat to Drive")
+        self.board.start_heartbeat()
+        snap = self.board.snapshot(max_age=None)
+        backfill = [(v["session_id"], n) for n, v in self.state.videos.items()
+                    if v["status"] == "done" and v.get("session_id")
+                    and v["session_id"] not in snap["done"]]
+        if backfill:
+            n = self.board.mark_done_many(backfill)
+            self.log(f"  shared queue: published {n}/{len(backfill)} done marker(s) for videos "
+                     f"tracked here earlier")
+        alive = sorted(m for m in snap["alive"] if m != machine)
+        self.log(f"  shared queue: this machine is {machine!r}; other live machines: "
+                 f"{', '.join(alive) or 'none'}"
+                 + (f"; sharing folders: {', '.join(a.share_folders) or 'all'}"
+                    if a.share_folders is not None else ""))
+
+    @staticmethod
+    def git_commit() -> str:
+        try:
+            return subprocess.run(["git", "-C", str(SCRIPTS_DIR), "rev-parse", "--short", "HEAD"],
+                                  capture_output=True, text=True, timeout=10).stdout.strip()
+        except Exception:
+            return ""
 
     def next_download(self, keys: list[str]):
         """First Drive zip that has work left (or is unopened) and isn't on disk."""
@@ -1016,6 +1496,11 @@ class Runner:
         self.state.save()
 
         keys = self.selected_sources()
+        if getattr(self.args, "drive_videos", None) and not self.args.solo:
+            self.start_board()
+        elif self.args.share_folders is not None:
+            raise SystemExit("--share-folders needs the shared queue (run --drive-videos, "
+                             "without --solo)")
         self.log(f"Run started: {len(keys)} source(s), staging {self.staging}, "
                  f"free {fmt_gb(free_bytes(self.staging))}"
                  + (f", host drive {self.host_path} free {fmt_gb(free_bytes(self.host_path))}"
@@ -1085,6 +1570,9 @@ class Runner:
                             self.state.save()
 
                 self.finalize_sources(keys, set(running.values()))
+                if self.board is not None:
+                    self.board.running = sorted(running.values())
+                    self.release_finished_folders(keys, set(running.values()))
 
                 # 2. stopping
                 if self.should_stop():
@@ -1102,7 +1590,7 @@ class Runner:
                 target = self.target_workers()
                 reserved = int(sum(sizes.values()) * OUTPUT_FACTOR)
                 while len(running) < target:
-                    nxt = self.next_video(keys, set(running.values()))
+                    nxt = self.next_video_for_me(keys, set(running.values()))
                     if nxt is None:
                         break
                     key, member, m, name = nxt
@@ -1163,9 +1651,16 @@ class Runner:
 
                 # 7. finished? paused? waiting for Drive?
                 if not running and download is None and upload_retry is None:
-                    if self.next_video(keys, set()) is None and self.next_download(keys) is None:
+                    left, blocked = self.work_left_for_me(keys)
+                    if not left and self.next_download(keys) is None:
                         retry = self.next_download_retry(keys) or self.next_video_retry(keys)
                         if retry is None:
+                            if blocked:
+                                self.log(f"Nothing left for this machine; {len(blocked)} video(s) "
+                                         f"are left to other machines — run with --share-folders "
+                                         f"to help with them:")
+                                for b in blocked[:20]:
+                                    self.log(f"    {b}")
                             break
                         self.waiting(f"Waiting for Drive: next download try of {retry[1]} at "
                                      f"{datetime.fromtimestamp(retry[0]):%H:%M}")
@@ -1182,6 +1677,8 @@ class Runner:
                     time.sleep(POLL_S if not _stop["now"] else 1)
         finally:
             pool.shutdown(wait=True)
+            if self.board is not None and self.should_stop():
+                self.board.leave()
 
         # Everything is tracked; outputs still waiting for Drive are retried for
         # up to --upload-wait-hours before this run gives up (the next run
@@ -1203,6 +1700,8 @@ class Runner:
                         break
                     time.sleep(5)
             self.finalize_sources(keys, set())
+            if self.board is not None:
+                self.board.leave()
         if self.stop_file.exists():
             self.log(f"Stopped by {self.stop_file} — delete it, then run the same command to continue.")
         elif _stop["now"]:
@@ -1322,6 +1821,10 @@ def main() -> None:
         p.add_argument("--dates", nargs="+", metavar="DATE",
                        help="with --drive-videos: only these date folders, e.g. 2026-07-11 "
                             "or a range 2026-07-11..2026-07-30")
+        p.add_argument("--machine", default=None, metavar="NAME",
+                       help="this machine's name in the shared queue and the logs (default: "
+                            "$THESIS_MACHINE, else the host name). Give one on Colab/Kaggle, "
+                            "whose host names change every session")
         p.add_argument("--only", action="append", metavar="NAME",
                        help="process only these sources (zip file name, e.g. 20260723.zip, "
                             "or folder path); repeatable")
@@ -1347,12 +1850,27 @@ def main() -> None:
             p.add_argument("--no-summary", action="store_true",
                            help="don't run summarize_session.py on each video's outputs "
                                 "before they are deleted")
+            p.add_argument("--share-folders", nargs="*", default=None, metavar="DATE",
+                           help="override: also take videos in date folders that another live "
+                                "machine owns (never a video it is tracking). Alone: every "
+                                "selected date; with dates (e.g. 2026-07-12 or a range): only those")
+            p.add_argument("--solo", action="store_true",
+                           help="don't use the shared queue on Drive (only when no other machine "
+                                "is tracking)")
             p.add_argument("--tracker-cmd", default=None, help=argparse.SUPPRESS)
-    sub.add_parser("status")
+    p = sub.add_parser("status")
+    p.add_argument("--machine", default=None)
+    p = sub.add_parser("board", help="who works where (the shared queue on Drive)")
+    p.add_argument("--machine", default=None)
+    p = sub.add_parser("release", help="drop every claim of a machine that is gone "
+                                       "(e.g. a Colab session that was cut off)")
+    p.add_argument("machine_name")
     p = sub.add_parser("retry")
     p.add_argument("video", help="video file name, or 'all' for every failed video")
     args = ap.parse_args()
 
+    if getattr(args, "machine", None):
+        os.environ["THESIS_MACHINE"] = args.machine    # read by drive_manager + child processes
     config.init(getattr(args, "params", None))
     runner = Runner(args)
 
@@ -1365,6 +1883,14 @@ def main() -> None:
 
     if args.cmd == "status":
         runner.print_status()
+        print_board(runner.log)
+        return
+    if args.cmd == "board":
+        print_board(runner.log)
+        return
+    if args.cmd == "release":
+        n = release_machine(args.machine_name, runner.log)
+        runner.log(f"released {n} claim(s) of {args.machine_name} and removed its heartbeat")
         return
     if args.cmd == "retry":
         V = runner.state.videos

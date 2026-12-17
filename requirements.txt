@@ -1,0 +1,23 @@
+# Packages the scripts import. Unpinned: for the exact versions the laptop
+# tracks with, run `pip freeze > requirements-lock.txt` on the laptop and
+# install that file on the new machine instead (run_info.json of any tracked
+# session also records the python / torch / ultralytics / opencv versions).
+#
+# torch + torchvision: install the build for the machine's CUDA version first
+# (https://pytorch.org/get-started/locally/); Colab and Kaggle already have them.
+torch
+torchvision
+ultralytics
+opencv-python
+numpy
+pandas
+pyarrow
+pyyaml
+tqdm
+
+# Only for the viewer (display_tracks.py) and analysis scripts — not needed on a
+# machine that only tracks:
+# flask
+# matplotlib
+# pillow
+# pytesseract

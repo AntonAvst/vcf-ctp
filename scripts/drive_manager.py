@@ -101,13 +101,42 @@ BACKOFF_BASE  = _STORAGE.backoff_base
 PENDING_DIR         = BUFFER_DIR / "pending"
 FAILURES_LOG        = BUFFER_DIR / "upload_failures.log"
 BYPASS_LOG          = BUFFER_DIR / "bypass_warnings.log"
-DRIVE_UPLOAD_LOG    = "upload_log.csv"    # relative path on Drive
+# Machine-wide logs on Drive: one file per machine (upload_log_<machine>.csv,
+# processing_log_<machine>.csv), because a merge (pull → append → push) is only
+# locked against other processes on the SAME machine — two machines merging
+# into one shared file at the same moment would drop each other's rows.
+# The old single files (upload_log.csv, processing_log.csv) are left as they
+# are; readers combine them with the per-machine ones.
+DRIVE_UPLOAD_LOG_LEGACY = "upload_log.csv"
+
+
+def machine_name() -> str:
+    """This machine's name for the shared logs and the batch queue: the
+    THESIS_MACHINE environment variable if set (batch_runner.py --machine sets
+    it; needed on Colab/Kaggle, whose host names change every session), else
+    the host name. Letters, digits, '-' and '_' only."""
+    import socket
+    raw = os.environ.get("THESIS_MACHINE") or socket.gethostname() or "unknown"
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", raw)
+    return re.sub(r"_{2,}", "_", name).strip("-_") or "unknown"   # '__' separates names on Drive
+
+
+def drive_upload_log() -> str:
+    return f"upload_log_{machine_name()}.csv"
+
+
 LOCAL_UPLOAD_LOG    = BUFFER_DIR / "upload_log_staging.csv"  # local append-only staging
 UPLOAD_LOG_HEADER   = "timestamp,caller,filename,drive_dest,size_bytes,status,attempt_number"
 
 # processing_log.csv — one row per processed video (track_and_dump.py, or
 # batch_runner.py when it runs several videos in parallel)
-DRIVE_PROCESSING_LOG    = "processing_log.csv"
+DRIVE_PROCESSING_LOG_LEGACY = "processing_log.csv"
+
+
+def drive_processing_log() -> str:
+    return f"processing_log_{machine_name()}.csv"
+
+
 LOCAL_PROCESSING_STAGING = BUFFER_DIR / "_batch_log_staging.csv"
 PROCESSING_LOG_HEADER   = ("timestamp,session_id,filename,status,"
                            "frames,duration_s,fps_processed,error,params_hash")
@@ -282,12 +311,12 @@ def _log_upload_success(caller: str, filename: str, drive_dest: str,
 
 def _flush_upload_log() -> None:
     """
-    Merge the local staging file into upload_log.csv on Drive.
+    Merge the local staging file into upload_log_<machine>.csv on Drive.
     One Drive round-trip regardless of how many rows were staged.
     Called once at the end of a batch or after a single non-batch upload.
     Safe to call even if the staging file is empty — exits early.
     """
-    _merge_staged_into_drive(LOCAL_UPLOAD_LOG, DRIVE_UPLOAD_LOG, UPLOAD_LOG_HEADER,
+    _merge_staged_into_drive(LOCAL_UPLOAD_LOG, drive_upload_log(), UPLOAD_LOG_HEADER,
                              "Upload log")
 
 
@@ -322,8 +351,8 @@ def _upgrade_processing_log(path: Path) -> None:
 
 
 def flush_processing_log() -> None:
-    """Merge staged processing_log.csv rows into the Drive copy (one round-trip)."""
-    _merge_staged_into_drive(LOCAL_PROCESSING_STAGING, DRIVE_PROCESSING_LOG,
+    """Merge staged rows into processing_log_<machine>.csv on Drive (one round-trip)."""
+    _merge_staged_into_drive(LOCAL_PROCESSING_STAGING, drive_processing_log(),
                              PROCESSING_LOG_HEADER, "Processing log",
                              upgrade=_upgrade_processing_log)
 

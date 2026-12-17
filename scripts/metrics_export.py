@@ -5,7 +5,8 @@ metrics_export.py — offline metrics exporter for the VCF-CTP development dashb
 Reads from:
   - calving_project.db  (SQLite)
   - collar_data/        (kinetic_data_*.csv / behavior_data_*.csv)
-  - processing_log.csv  (Drive-synced batch log)
+  - processing_log.csv + processing_log_<machine>.csv  (Drive-synced batch logs,
+    pulled at start; one file per machine since batches run on several machines)
   - reid_gallery/       (.npy files — optional, for gallery slot counts)
   - .buffer/            (dirty flags, buffer queue)
 
@@ -48,7 +49,7 @@ SCRIPTS_DIR  = Path(__file__).parent
 DEFAULT_DB           = LOCAL_DB_PATH
 DEFAULT_COLLAR_DIR   = LOCAL_COLLAR_DIR
 DEFAULT_GALLERY_DIR  = LOCAL_GALLERY_DIR
-DEFAULT_PROC_LOG     = LOCAL_ROOT / "processing_log.csv"          # synced from Drive
+DEFAULT_PROC_LOG     = LOCAL_ROOT / "processing_log.csv"          # + processing_log_*.csv beside it
 # output path / watch / pretty: config/cli.yaml → metrics_export:
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -82,6 +83,37 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return bool(rows)
 
 
+def pull_processing_logs(dest_dir: Path) -> None:
+    """Copy processing_log.csv and every processing_log_<machine>.csv from the
+    Drive root into dest_dir (non-fatal: offline, the local copies are used)."""
+    import subprocess
+    from drive_manager import DRIVE_ROOT
+    try:
+        r = subprocess.run(["rclone", "copy", "--max-depth", "1",
+                            "--include", "processing_log*.csv", f"{DRIVE_ROOT}/", str(dest_dir)],
+                           capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            print(f"WARNING: could not pull the processing logs from Drive: "
+                  f"{(r.stderr or '').strip()[-200:]}")
+    except Exception as e:
+        print(f"WARNING: could not pull the processing logs from Drive ({e})")
+
+
+def read_processing_logs(proc_log_path: Path) -> pd.DataFrame | None:
+    """processing_log.csv (older, single-machine rows) plus every
+    processing_log_<machine>.csv in the same folder, as one table with a
+    `machine` column ('' for the old file). None if there are none."""
+    frames = []
+    for f in sorted(proc_log_path.parent.glob("processing_log*.csv")):
+        m = re.fullmatch(r"processing_log(?:_(.+))?\.csv", f.name)
+        if not m:
+            continue
+        df = pd.read_csv(f, parse_dates=["timestamp"])
+        df["machine"] = m.group(1) or ""
+        frames.append(df)
+    return pd.concat(frames, ignore_index=True) if frames else None
+
+
 # ── Section exporters ─────────────────────────────────────────────────────────
 
 def export_pipeline(conn: sqlite3.Connection, proc_log_path: Path) -> dict:
@@ -92,9 +124,13 @@ def export_pipeline(conn: sqlite3.Connection, proc_log_path: Path) -> dict:
     proc_summary  = {"total": 0, "ok": 0, "error": 0, "interrupted": 0, "skipped": 0,
                      "avg_fps": None, "total_frames": 0, "total_duration_s": 0}
 
-    if proc_log_path.exists():
+    try:
+        pl = read_processing_logs(proc_log_path)
+    except Exception as e:
+        pl = None
+        proc_summary["read_error"] = str(e)
+    if pl is not None:
         try:
-            pl = pd.read_csv(proc_log_path, parse_dates=["timestamp"])
             proc_summary["total"]         = len(pl)
             proc_summary["ok"]            = int((pl["status"] == "ok").sum())
             proc_summary["error"]         = int((pl["status"] == "error").sum())
@@ -105,6 +141,16 @@ def export_pipeline(conn: sqlite3.Connection, proc_log_path: Path) -> dict:
             ok_fps = pl.loc[pl["status"] == "ok", "fps_processed"].dropna()
             if len(ok_fps):
                 proc_summary["avg_fps"] = round(float(ok_fps.mean()), 1)
+            by_machine = {}
+            for mach, g in pl.groupby("machine"):
+                ok = g[g["status"] == "ok"]
+                by_machine[mach or "(before per-machine logs)"] = {
+                    "ok": int(len(ok)), "error": int((g["status"] == "error").sum()),
+                    "total_frames": int(ok["frames"].sum()),
+                    "total_duration_s": float(ok["duration_s"].sum()),
+                    "avg_fps": round(float(ok["fps_processed"].mean()), 1) if len(ok) else None,
+                }
+            proc_summary["by_machine"] = by_machine
 
             for _, row in pl.sort_values("timestamp", ascending=False).head(6).iterrows():
                 recent_videos.append({
@@ -116,6 +162,7 @@ def export_pipeline(conn: sqlite3.Connection, proc_log_path: Path) -> dict:
                     "fps":        round(float(row["fps_processed"]), 1)
                                if pd.notna(row.get("fps_processed")) else None,
                     "error":      str(row["error"]) if pd.notna(row.get("error")) else None,
+                    "machine":    str(row.get("machine", "")),
                 })
         except Exception as e:
             proc_summary["read_error"] = str(e)
@@ -548,6 +595,8 @@ def main():
     collar_dir  = DEFAULT_COLLAR_DIR
     gallery_dir = DEFAULT_GALLERY_DIR
     proc_log    = DEFAULT_PROC_LOG
+    proc_log.parent.mkdir(parents=True, exist_ok=True)
+    pull_processing_logs(proc_log.parent)
     buffer_dir  = BUFFER_DIR
     out_path    = config.resolve_path(M.out)
 
