@@ -26,7 +26,7 @@ Idempotency key
 Usage
 -----
   python3 calving_ledger_ingest.py \\
-      --file  gazit_calving_events_202505_202605.xlsx \\
+      --file  calving_data_gazit_202609202610.xlsx \\
       --farm  gazit
 
   # Parse + validate only, write nothing:
@@ -52,7 +52,7 @@ import os
 import sqlite3
 import sys
 import warnings
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 import pandas as pd
@@ -244,6 +244,19 @@ _DROP_COLS = set()
 def _ensure_tables(conn: sqlite3.Connection) -> None:
     conn.execute(_CALVING_LEDGER_DDL)
     conn.execute(_CALVING_FEATURES_DDL)
+    # reconcile.py creates an older calving_ledger (event_id, real_id,
+    # calving_dt, outcome only). If that one is already in the DB, the
+    # CREATE above does nothing, so add the audit columns and the
+    # uniqueness key here; otherwise every insert fails.
+    have = {r[1] for r in conn.execute("PRAGMA table_info(calving_ledger)")}
+    for col in ("source_farm", "source_file", "ingested_at"):
+        if col not in have:
+            conn.execute(f"ALTER TABLE calving_ledger ADD COLUMN {col} TEXT")
+            print(f"  [migrate] Added column calving_ledger.{col} (TEXT)")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_calving_ledger_cow_dt "
+        "ON calving_ledger(real_id, calving_dt)"
+    )
     conn.commit()
 
 
@@ -310,7 +323,7 @@ def _insert_rows(
     Returns stats dict: {inserted, skipped, overwritten, errors}.
     """
     stats = {"inserted": 0, "skipped": 0, "overwritten": 0, "errors": 0}
-    now_str = datetime.utcnow().isoformat()
+    now_str = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
 
     feature_cols = [
         c for c in df.columns
@@ -607,6 +620,11 @@ def main():
     conn.close()
 
     # ---- Sync DB back to Drive ----------------------------------------------
+    if stats["errors"]:
+        _print_report(df, stats, farm, args.file, args.dry_run)
+        print(f"[ingest] {stats['errors']} row(s) failed: DB NOT synced to "
+              f"Drive. Fix the cause and re-run.", file=sys.stderr)
+        sys.exit(1)
     if not args.dry_run:
         try:
             dm.sync_db(session_id="ledger_ingest")
