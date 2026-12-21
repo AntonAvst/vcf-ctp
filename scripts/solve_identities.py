@@ -6,7 +6,7 @@ Works only on what summarize_session.py wrote (outputs/<sid>/summary/, a few
 MB per session), never on the raw per-frame data, so a run over every session
 takes minutes and can be repeated freely while settings are tuned.
 
-PART 1 (this file, so far) — the track graph, no identities yet:
+PART 1 — the track graph, no identities yet:
   1. stitching   join one cow's track fragments within a camera (also across
                  two consecutive video files): 'short' dropouts by position,
                  'still' re-detections of a cow that stayed in place by position
@@ -17,7 +17,20 @@ PART 1 (this file, so far) — the track graph, no identities yet:
                  one camera; chains on two cameras at once (beyond the clock
                  tolerance) unless both are in their shared zone; a jump within
                  a camera faster than a cow walks
-PART 2 (next) — anchors (hand labels, collar matches) and propagation.
+PART 2 — identities (skipped with --stitch-only):
+  5. inputs      hand labels (display_tracks.py), the daily group list, collar data
+  6. units       a track that looks like two cows (split statistics) is cut at the
+                 switch point; crowded seconds (huddles) are marked per box
+  7. anchors     hand labels (minus a held-out share, kept for the test) name the
+                 side of the track holding the labelled frame; long chains are
+                 matched to collars (kinetic_match.py scoring, candidates = the
+                 group that day); a hand label overrules a collar match
+  8. links       part 1's links, chain → later chain on one camera (walking speed,
+                 alike, mutual best), and two cameras' shared zones
+  9. spread      best-first from all anchors; confidence falls at each link (much
+                 more in a crowd); stops at min_conf, max_hops, max_reach_s, a cow
+                 not in the group that day, a cow already somewhere else then, and
+                 where two cows arrive about equally sure
 
 Each run writes a folder (default ~/thesis_workspace/identity/runs/<run_id>/):
   tracks.parquet            every raw track: its chain, position in it
@@ -29,14 +42,33 @@ Each run writes a folder (default ~/thesis_workspace/identity/runs/<run_id>/):
   same_camera_pairs.parquet chain pairs seen together on one camera: shared
                             seconds, box overlap, duplicate or not
   audit_stitches.csv        random accepted links to check by eye in display_tracks.py
+  identity_assignments.parquet  (part 2) one row per unit (a track, or one side of a
+                            switched track): cow_id, confidence, source (label,
+                            collar, spread), anchor, links / hops followed, time
+                            from the anchor, contested flag
+  labels.parquet            every labelled track: status (anchor, held_out, ...)
+  holdout_check.parquet     held-out labels against what the solve gave them
+  collar_matches.parquet    every chain scored against the collars: best cow, r,
+                            margin, p, accepted, and for labelled chains the
+                            labelled cow's r and rank
+  anchors.parquet           every anchor placed
+  propagation_links.parquet every link propagation may follow, with weight and
+                            crowded flag
+  conflicts.parquet         assignments refused, and why
+  huddles.parquet           crowded share per camera and minute
   identity.yaml             the settings used
-  run.json                  inputs, counts at every step, constraint statistics, timings
+  run.json                  inputs, counts at every step, constraint statistics,
+                            identity counts, collar check, held-out check, timings
 
 Usage (from scripts/):
     python3 solve_identities.py --sync                      # fetch new summaries from Drive, all days
     python3 solve_identities.py --days 2026-06-30           # one day, summaries already fetched
     python3 solve_identities.py --summaries ~/summaries     # summaries from a local folder
     python3 solve_identities.py --upload                    # also copy the run folder to Drive
+    python3 solve_identities.py --days 2026-07-12 --no-collar   # labels only
+    python3 solve_identities.py --stitch-only               # part 1 only
+    # local copies instead of Drive:
+    python3 solve_identities.py --labels DIR --group-list FILE --collar-dir DIR
 """
 
 from __future__ import annotations
@@ -89,6 +121,14 @@ REQUIRED = {
     "constraints": ["same_camera_max_overlap_s", "duplicate_iou", "duplicate_share",
                     "max_speed_body_per_s", "max_speed_base", "camera_clock_tolerance_s",
                     "min_zone_share", "transit_s"],
+    "labels": ["anchor_conf", "holdout_share", "holdout_by", "holdout_seed",
+               "switch_min_eff", "switch_min_gap", "switch_min_frac", "switch_max_interleave"],
+    "collar": ["enabled", "min_chain_s", "null_pad_s", "anchor_conf", "corr_threshold",
+               "min_margin", "max_p"],
+    "huddle": ["near_dist", "min_neighbours", "edge_window_s", "min_share", "factor"],
+    "propagation": ["stitch_weight_short", "stitch_weight_still", "reconnect_max_gap_s",
+                    "reconnect_min_cos", "reconnect_margin", "reconnect_weight", "cross_min_s",
+                    "cross_weight", "max_hops", "max_reach_s", "min_conf", "contest_margin"],
 }
 
 
@@ -164,6 +204,12 @@ def load_inputs(sessions):
     idx = pd.Series(T.index.values, index=pd.MultiIndex.from_frame(T[["session_id", "temp_id"]]))
 
     E = pd.concat(E, ignore_index=True)
+    # ID-switch statistics: from the camera mode with the most effective frames
+    sw = (E.sort_values("n_eff").drop_duplicates(["session_id", "temp_id"], keep="last")
+          .set_index(["session_id", "temp_id"]))
+    at = pd.MultiIndex.from_frame(T[["session_id", "temp_id"]])
+    for c in ("n_eff", "split_gap", "split_frac", "split_interleave", "split_t"):
+        T[f"sw_{c}"] = sw[c].reindex(at).to_numpy(np.float64)
     emb = {}
     for mode in ("day", "night"):
         m = np.full((len(T), EMBED_DIM), np.nan, np.float32)
@@ -444,6 +490,745 @@ def constraint_stats(ch: pd.DataFrame, P: pd.DataFrame, zones: dict, c) -> dict:
     return st
 
 
+# ═════════════════════════════════════════════════════════════════════════════
+# PART 2 — identities
+# ═════════════════════════════════════════════════════════════════════════════
+
+def day_of(t: float):
+    """Calendar day of a time (seconds since 1970 on the farm clock)."""
+    return (datetime(1970, 1, 1) + timedelta(seconds=float(t))).date()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5. Inputs: group list, hand labels, collar data
+# ─────────────────────────────────────────────────────────────────────────────
+
+def load_group_list(path: str | None):
+    """The daily group lists: from a local file or folder, else from Drive."""
+    import group_list
+    if not path:
+        return group_list.load(pattern=config.cli().display_tracks.group_list_pattern, log=log)
+    p = Path(path).expanduser()
+    files = sorted(p.glob("*.csv")) if p.is_dir() else [p]
+    days, groups = {}, set()
+    for f in files:
+        group_list._parse_file(f, days, groups)
+    if not days:
+        log(f"group list: nothing read from {p}")
+        return None
+    gl = group_list.GroupList(days, groups, [f.name for f in files])
+    log(f"group list: {gl.name}, {len(days)} days from {', '.join(gl.sources)}")
+    return gl
+
+
+def load_label_rows(path: str | None) -> list[dict]:
+    """Every label row (all sessions): from a local folder of <sid>.csv, else from Drive."""
+    import identity_labels as il
+    if path:
+        rows = []
+        for f in sorted(Path(path).expanduser().glob("*.csv")):
+            rows += il._parse(f.read_text(encoding="utf-8"))
+        return rows
+    rows = il.load_all_from_drive(log=log)
+    if rows is None:
+        raise SystemExit("labels: could not read them from Drive (use --labels DIR for a local copy)")
+    return rows
+
+
+def _hash_share(value: str, seed: str) -> float:
+    return int(hashlib.sha1(f"{seed}|{value}".encode()).hexdigest()[:12], 16) / float(16 ** 12)
+
+
+def label_table(rows: list[dict], T: pd.DataFrame, gl, s) -> pd.DataFrame:
+    """One row per labelled track (its latest label), with the track it points to,
+    the time of the labelled frame, held-out flag and status:
+      anchor            used as an anchor
+      held_out          kept for the test (never an anchor)
+      track_not_loaded  the session is not in this run
+      noise             the track's chain is flagged as noise
+      off_group         the cow is not in the group that day (a typo?)"""
+    import identity_labels as il
+    by_s: dict[str, list[dict]] = {}
+    for r in rows:
+        by_s.setdefault(r["session_id"], []).append(r)
+    out = []
+    for sid, rs in by_s.items():
+        for tid, r in il.current(rs).items():
+            try:
+                cow = int(float(r["cow_id"]))
+            except (TypeError, ValueError):
+                continue
+            fi = r.get("frame_index")
+            out.append({"session_id": sid, "temp_id": int(tid), "cow_id": cow,
+                        "frame_index": float(fi) if fi not in ("", None) else np.nan,
+                        "labelled_at": r.get("labelled_at", "")})
+    cols = ["session_id", "temp_id", "cow_id", "frame_index", "labelled_at"]
+    L = pd.DataFrame(out, columns=cols)
+    L["key"] = L.session_id + ":" + L.temp_id.astype(str)
+    L["track"] = pd.Series(T.index.values, index=T.key).reindex(L.key).to_numpy()
+    by = L.key if s.holdout_by == "track" else L.cow_id.astype(str)
+    L["held_out"] = [_hash_share(v, str(s.holdout_seed)) < s.holdout_share for v in by]
+
+    L["t_label"] = np.nan
+    L["status"] = "anchor"
+    ok = L.track.notna()
+    L.loc[~ok, "status"] = "track_not_loaded"
+    if ok.any():
+        tr = T.loc[L.loc[ok, "track"].astype(int)]
+        span_f = (tr.frame_end - tr.frame_start).to_numpy(float)
+        frac = np.where(span_f > 0, (L.loc[ok, "frame_index"].to_numpy(float) - tr.frame_start.to_numpy())
+                        / np.where(span_f > 0, span_f, 1), 0.5)
+        frac = np.clip(np.nan_to_num(frac, nan=0.5), 0, 1)
+        L.loc[ok, "t_label"] = tr.t_start.to_numpy() + frac * (tr.t_end - tr.t_start).to_numpy()
+        L.loc[ok & L.track.map(lambda k: bool(T.noise.iat[int(k)]) if pd.notna(k) else False),
+              "status"] = "noise"
+    if gl is not None:
+        for i in L.index[L.status == "anchor"]:
+            if gl.check(int(L.at[i, "cow_id"]), [day_of(L.at[i, "t_label"])])["status"] == "off_list":
+                L.at[i, "status"] = "off_group"
+    L.loc[(L.status == "anchor") & L.held_out, "status"] = "held_out"
+    return L
+
+
+def collar_params(S) -> SimpleNamespace:
+    """The collar matcher's settings: params.yaml kinetic_match, with the
+    acceptance thresholds taken from identity.yaml collar:."""
+    km = dict(vars(config.params().kinetic_match))
+    for k in ("corr_threshold", "min_margin", "max_p"):
+        km[k] = getattr(S.collar, k)
+    return SimpleNamespace(**km)
+
+
+def load_collar(days: list, signal: str, collar_dir: str | None) -> pd.DataFrame | None:
+    """Collar rows for these days (signal: behavior or kinetic). From a local
+    folder of <signal>_data_*.csv (read in chunks, only these days kept), or
+    from Drive through drive_manager's day cache."""
+    if not days:
+        return None
+    lo = datetime.combine(min(days), datetime.min.time())
+    hi = datetime.combine(max(days), datetime.min.time()) + timedelta(days=1)
+    if collar_dir is None:
+        import drive_manager as dmod
+        return dmod.load_collar_data(lo, hi, kind=signal)
+    want = {d.strftime("%Y-%m-%d") for d in pd.date_range(lo - timedelta(days=1), hi)}
+    cols = (["AnimalId", "datetime", "f_1_2", "f_2_3", "v"] if signal == "behavior"
+            else ["AnimalId", "datetime", "KineticsCountR"])
+    parts = []
+    for f in sorted(Path(collar_dir).expanduser().glob(f"{signal}_data_*.csv")):
+        for chunk in pd.read_csv(f, usecols=cols, chunksize=2_000_000):
+            chunk = chunk[chunk["datetime"].astype(str).str[:10].isin(want)]
+            if len(chunk):
+                parts.append(chunk)
+    if not parts:
+        return None
+    df = pd.concat(parts, ignore_index=True)
+    df["datetime"] = pd.to_datetime(df["datetime"], format="ISO8601")
+    return df.drop_duplicates(["AnimalId", "datetime"]).sort_values(["AnimalId", "datetime"])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6. Switched tracks, nodes, crowding
+# ─────────────────────────────────────────────────────────────────────────────
+
+def switch_flags(T: pd.DataFrame, s) -> np.ndarray:
+    """Tracks whose frames form two clean groups, one before and one after a
+    point in time (summarize_session's split statistics): likely two cows."""
+    return ((T.sw_n_eff >= s.switch_min_eff) & (T.sw_split_gap >= s.switch_min_gap)
+            & (T.sw_split_frac >= s.switch_min_frac)
+            & (T.sw_split_interleave <= s.switch_max_interleave)
+            & (T.sw_split_t > T.t_start) & (T.sw_split_t < T.t_end)).to_numpy()
+
+
+def build_nodes(T: pd.DataFrame, switched: np.ndarray):
+    """The units that get a cow: one per track kept, two (before / after the
+    switch point) for a switched track. in_node / out_node: the node a link
+    into / out of the track attaches to (-1 for noise tracks)."""
+    live = ~T.noise.to_numpy()
+    rows = []
+    in_node = np.full(len(T), -1, np.int64)
+    out_node = np.full(len(T), -1, np.int64)
+    ts, te, st = T.t_start.to_numpy(), T.t_end.to_numpy(), T.sw_split_t.to_numpy()
+    for k in np.flatnonzero(live):
+        if switched[k]:
+            in_node[k] = len(rows)
+            rows.append((k, "before_switch", ts[k], st[k]))
+            out_node[k] = len(rows)
+            rows.append((k, "after_switch", st[k], te[k]))
+        else:
+            in_node[k] = out_node[k] = len(rows)
+            rows.append((k, "whole", ts[k], te[k]))
+    N = pd.DataFrame(rows, columns=["track", "part", "t0", "t1"])
+    N["camera"] = T.camera.to_numpy()[N.track]
+    N["chain"] = T.chain.to_numpy()[N.track]
+    N.index.name = "node"
+    return N, in_node, out_node
+
+
+def node_at(track: int, t: float, T, switched, in_node, out_node) -> int:
+    if switched[track] and t >= T.sw_split_t.iat[track]:
+        return int(out_node[track])
+    return int(in_node[track])
+
+
+def crowding(T: pd.DataFrame, X: pd.DataFrame, h) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """A box is 'crowded' in a second when at least min_neighbours other boxes
+    on the same camera have their centres within near_dist box sizes (boxes
+    almost on top of each other are one cow's duplicates and don't count).
+    → per track: crowded share over its first / last edge_window_s and overall;
+      per camera and minute: crowded share (the huddles table)."""
+    noise = T.noise.to_numpy()
+    Xl = X[~noise[X.track.to_numpy()]].reset_index(drop=True)
+    Xl = Xl.assign(s=np.sqrt(np.clip(Xl.w * Xl.h, 1, None)), i=np.arange(len(Xl)))
+    nb = np.zeros(len(Xl), np.int32)
+    for _, g in Xl.groupby([Xl.camera, Xl.t // 3600]):
+        g = g[["t", "cx", "cy", "s", "i"]]
+        m = g.merge(g, on="t", suffixes=("a", "b"))
+        m = m[m.ia != m.ib]
+        d = np.hypot(m.cxa - m.cxb, m.cya - m.cyb) / ((m.sa + m.sb) / 2)
+        close = (d < h.near_dist) & (d >= 0.15)
+        nb += np.bincount(m.ia.to_numpy()[close.to_numpy()], minlength=len(Xl)).astype(np.int32)
+    Xl["crowded"] = nb >= h.min_neighbours
+    ts = T.t_start.to_numpy()[Xl.track.to_numpy()]
+    te = T.t_end.to_numpy()[Xl.track.to_numpy()]
+    first = Xl.t < ts + h.edge_window_s
+    last = Xl.t >= te - h.edge_window_s
+    tr = pd.DataFrame({
+        "crowd_start": Xl[first].groupby("track").crowded.mean(),
+        "crowd_end": Xl[last].groupby("track").crowded.mean(),
+        "crowd_all": Xl.groupby("track").crowded.mean(),
+    }).reindex(T.index).fillna(0.0)
+    hud = (Xl.assign(minute=(Xl.t // 60) * 60)
+           .groupby(["camera", "minute"])
+           .agg(boxes=("crowded", "size"), crowded_share=("crowded", "mean"))
+           .reset_index())
+    hud["boxes_per_s"] = hud.boxes / 60.0
+    hud["time"] = pd.to_datetime(hud.minute, unit="s")
+    return tr, hud.drop(columns="boxes")
+
+
+def track_zone_shares(T: pd.DataFrame, X: pd.DataFrame) -> dict:
+    """{(camera, partner): share of each track's seconds inside their shared zone}."""
+    out = {}
+    for zp in config.params().camera_topology:
+        for cam, partner, poly in ((zp.camera_a, zp.camera_b, zp.zone_a_poly),
+                                   (zp.camera_b, zp.camera_a, zp.zone_b_poly)):
+            m = (X.camera == cam).to_numpy()
+            if m.any():
+                inz = _in_poly(X.cx.to_numpy()[m], X.cy.to_numpy()[m], poly)
+                out[(cam, partner)] = pd.Series(inz).groupby(X.track.to_numpy()[m]).mean()
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. Collar anchors
+# ─────────────────────────────────────────────────────────────────────────────
+
+COLLAR_COLS = ["chain", "camera", "t_start", "t_end", "duration_s", "n_candidates", "best_aid",
+               "best_r", "second_aid", "second_r", "margin", "p_value", "n_bins", "offset_s",
+               "accepted", "reason", "label_cow", "label_n", "label_cows", "label_agrees",
+               "true_r", "true_rank", "status"]
+
+
+def collar_matches(T, ch, X, L, gl, S, collar: pd.DataFrame | None, switched) -> pd.DataFrame:
+    """Compare each long chain's movement (per-second box centres) with the
+    collar activity of every cow in the group that day — kinetic_match.py's
+    scoring: per collar window, best clock offset, permutation test at the
+    wrong times. Chains holding hand labels also record where the labelled cow
+    ranked (true_r, true_rank): the check of whether collars name cows at all."""
+    import kinetic_match as kmm
+    km = collar_params(S)
+    live = ch[~ch.noise & (ch.duration_s >= S.collar.min_chain_s)]
+    if collar is None or collar.empty or live.empty:
+        return pd.DataFrame(columns=COLLAR_COLS)
+    activity = (kmm.behavior_activity(collar, km.behavior_weights) if km.signal == "behavior"
+                else kmm.kinetic_activity(collar))
+    chain_of = T.chain.to_numpy()[X.track.to_numpy()]
+    Xc = X.assign(chain=chain_of)
+    Xc = Xc[Xc.chain.isin(live.index)]
+    lab = L[L.track.notna()].assign(chain=lambda d: T.chain.to_numpy()[d.track.astype(int)])
+    per_day = {}
+    rows = []
+    for cid, g in Xc.groupby("chain"):
+        r = live.loc[cid]
+        day = day_of(r.t_start)
+        if day not in per_day:
+            cands = gl.cows_on(day) if gl is not None else None
+            act = activity[activity.AnimalId.isin(cands)] if cands else activity
+            per_day[day] = kmm.collar_windows(act)
+        cw_all = per_day[day]
+        g = g.sort_values("t").drop_duplicates("t")
+        rec = {"chain": cid, "camera": r.camera, "t_start": r.t_start, "t_end": r.t_end,
+               "duration_s": r.duration_s}
+        labs = lab[lab.chain == cid]
+        cows = labs.cow_id.value_counts()
+        rec.update(label_cow=int(cows.index[0]) if len(cows) else np.nan, label_n=int(len(labs)),
+                   label_cows=int(len(cows)))
+        if len(cw_all.aids) == 0:
+            rows.append(rec | {"accepted": False, "reason": "no collar windows", "n_candidates": 0})
+            continue
+        # collar windows from null_pad_s around the chain: the chain covers only part of
+        # them (the rest are NaN at the true alignment), and the wrong-time test slides
+        # the chain over all of them — real wrong times, not a few minutes of its own span
+        pad = S.collar.null_pad_s
+        cw = cw_all.subset((cw_all.w1 > r.t_start - pad) & (cw_all.w0 < r.t_end + pad))
+        if len(cw.aids) == 0:
+            rows.append(rec | {"accepted": False, "reason": "no collar data in the chain's span",
+                               "n_candidates": 0})
+            continue
+        path = kmm.track_path(g.t.to_numpy(float), g.cx.to_numpy(float), g.cy.to_numpy(float),
+                              km.step_seconds, km.max_step_gap_s)
+        y = kmm._detrend(cw.value, cw.run, km.detrend)
+        shifts = kmm.null_shifts(cw.span[1] - cw.span[0], km)
+        stat, scores = kmm._score_track(path, cw, y, shifts, km)
+        rec.update({k: stat[k] for k in ("best_aid", "best_r", "second_aid", "second_r", "margin",
+                                         "p_value", "n_bins", "offset_s", "accepted", "reason")})
+        rec["n_candidates"] = int(len(cw.aids))
+        if len(cows) and scores:
+            sc = pd.DataFrame(scores).sort_values("correlation", ascending=False).reset_index(drop=True)
+            hit = sc.index[sc.AnimalId == rec["label_cow"]]
+            rec["true_r"] = float(sc.correlation[hit[0]]) if len(hit) else np.nan
+            rec["true_rank"] = int(hit[0]) + 1 if len(hit) else np.nan
+        rows.append(rec)
+    M = pd.DataFrame(rows).reindex(columns=COLLAR_COLS)
+    M["accepted"] = M.accepted.fillna(False).astype(bool)
+    M["label_agrees"] = np.where(M.label_cow.notna() & M.best_aid.notna(),
+                                 M.best_aid == M.label_cow, np.nan)
+    # a hand label (not a held-out one) in the chain overrules a collar match that disagrees
+    anchor_labs = lab[lab.status == "anchor"].groupby("chain").cow_id.agg(set)
+    M["status"] = np.where(M.accepted, "anchor", "not_accepted")
+    for i in M.index[M.accepted]:
+        cows = anchor_labs.get(M.at[i, "chain"])
+        if cows and M.at[i, "best_aid"] not in cows:
+            M.at[i, "status"] = "overruled_by_label"
+    return M
+
+
+def collar_threshold_grid(M: pd.DataFrame) -> list[dict]:
+    """Precision / coverage of collar matches on chains with exactly one
+    labelled cow, over a grid of thresholds — to choose them, without a re-run."""
+    m = M[(M.label_cows == 1) & M.best_r.notna()]
+    out = []
+    if m.empty:
+        return out
+    for r in (0.2, 0.25, 0.3, 0.35, 0.45):
+        for mg in (0.0, 0.05, 0.1):
+            for p in (0.05, 0.01):
+                acc = m[(m.best_r >= r) & (m.margin.fillna(1) >= mg) & (m.p_value <= p)]
+                out.append({"corr_threshold": r, "min_margin": mg, "max_p": p,
+                            "labelled_chains": int(len(m)), "accepted": int(len(acc)),
+                            "correct": int((acc.best_aid == acc.label_cow).sum())})
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8. Links that propagation may follow
+# ─────────────────────────────────────────────────────────────────────────────
+
+EDGE_COLS = ["a_node", "b_node", "a_track", "b_track", "kind", "weight", "crowded",
+             "gap_s", "dist", "cos", "n_s"]
+
+
+def stitch_edges(C, T, in_node, out_node, crowd, S) -> pd.DataFrame:
+    """Part 1's accepted links: the next track of one chain."""
+    p, h = S.propagation, S.huddle
+    l = C[C.decision == "linked"]
+    l = l[in_node[l.a.to_numpy()] >= 0]
+    a, b = l.a.to_numpy(), l.b.to_numpy()
+    crowded = np.maximum(crowd.crowd_end.to_numpy()[a], crowd.crowd_start.to_numpy()[b]) >= h.min_share
+    return pd.DataFrame({
+        "a_node": out_node[a], "b_node": in_node[b], "a_track": a, "b_track": b,
+        "kind": "stitch_" + l.tier.to_numpy(),
+        "weight": np.where(l.tier.to_numpy() == "short", p.stitch_weight_short, p.stitch_weight_still),
+        "crowded": crowded, "gap_s": l.gap.to_numpy(), "dist": l.dist.to_numpy(),
+        "cos": l.cos.to_numpy(), "n_s": np.nan})
+
+
+def reconnect_edges(T, ch, emb, in_node, out_node, crowd, S) -> pd.DataFrame:
+    """A chain that ends, and a later chain on the same camera that starts close
+    enough to be reached at walking speed and looks alike (cosine ≥
+    reconnect_min_cos). Kept only when each is the other's best match by
+    reconnect_margin over every other reachable candidate with an embedding."""
+    p, c, h, st = S.propagation, S.constraints, S.huddle, S.stitching
+    live = ch[~ch.noise]
+    first = T[T.chain_pos == 0].set_index("chain").reindex(live.index)["key"]
+    idx = pd.Series(T.index.values, index=T.key)
+    rows = []
+    for cam, g in live.groupby("camera"):
+        last_tr = T[T.chain.isin(g.index)].sort_values("chain_pos").groupby("chain").tail(1)
+        first_tr = T.loc[idx.reindex(first.reindex(g.index)).to_numpy()]
+        first_tr = first_tr.sort_values("t_start")
+        fs = first_tr.t_start.to_numpy()
+        fi = first_tr.index.to_numpy()
+        for e in last_tr.itertuples():
+            lo = np.searchsorted(fs, e.t_end - st.max_overlap_s, side="right")
+            hi = np.searchsorted(fs, e.t_end + p.reconnect_max_gap_s, side="right")
+            if hi <= lo:
+                continue
+            j = fi[lo:hi]
+            j = j[T.chain.to_numpy()[j] != e.chain]
+            if not len(j):
+                continue
+            gap = T.t_start.to_numpy()[j] - e.t_end
+            size = (e.end_size + T.start_size.to_numpy()[j]) / 2
+            dist = np.hypot(T.start_cx.to_numpy()[j] - e.end_cx, T.start_cy.to_numpy()[j] - e.end_cy) / size
+            ok = dist <= c.max_speed_base + c.max_speed_body_per_s * np.clip(gap, 0, None)
+            j, gap, dist = j[ok], gap[ok], dist[ok]
+            if not len(j):
+                continue
+            cos = pair_cos(emb, np.full(len(j), e.Index), j, st.min_eff_frames_for_cos)
+            for k in range(len(j)):
+                rows.append((e.Index, int(j[k]), float(gap[k]), float(dist[k]), float(cos[k])))
+    R = pd.DataFrame(rows, columns=["a", "b", "gap_s", "dist", "cos"])
+    if R.empty:
+        return pd.DataFrame(columns=EDGE_COLS)
+    R = R[R.cos.notna()]
+    best_a = R.groupby("a").cos.transform("max")
+    best_b = R.groupby("b").cos.transform("max")
+    second_a = R.groupby("a").cos.transform(lambda v: np.sort(v.to_numpy())[-2] if len(v) > 1 else -1.0)
+    second_b = R.groupby("b").cos.transform(lambda v: np.sort(v.to_numpy())[-2] if len(v) > 1 else -1.0)
+    keep = ((R.cos >= p.reconnect_min_cos) & (R.cos == best_a) & (R.cos == best_b)
+            & (R.cos - second_a >= p.reconnect_margin) & (R.cos - second_b >= p.reconnect_margin))
+    R = R[keep]
+    a, b = R.a.to_numpy(), R.b.to_numpy()
+    crowded = np.maximum(crowd.crowd_end.to_numpy()[a], crowd.crowd_start.to_numpy()[b]) >= h.min_share
+    return pd.DataFrame({"a_node": out_node[a], "b_node": in_node[b], "a_track": a, "b_track": b,
+                         "kind": "reconnect", "weight": p.reconnect_weight, "crowded": crowded,
+                         "gap_s": R.gap_s.to_numpy(), "dist": R.dist.to_numpy(),
+                         "cos": R.cos.to_numpy(), "n_s": np.nan})
+
+
+CROSS_MIN_PRESENCE_OVERLAP = 0.5   # the two tracks' time in the zone must mostly coincide
+
+
+def cross_edges(T, X, switched, in_node, out_node, S) -> pd.DataFrame:
+    """One cow seen by two cameras in their shared zone: seconds in which exactly
+    one kept track is inside the zone on each camera pair the two tracks; a pair
+    with ≥ cross_min_s such seconds, whose time in the zone mostly coincides,
+    is a link. (Camera clocks may differ by up to the clock tolerance, so this
+    is most reliable for cows that stay in the zone a while.)"""
+    p = S.propagation
+    noise = T.noise.to_numpy()
+    Xl = X[~noise[X.track.to_numpy()]]
+    rows = []
+    for zp in config.params().camera_topology:
+        sides = []
+        for cam, poly in ((zp.camera_a, zp.zone_a_poly), (zp.camera_b, zp.zone_b_poly)):
+            m = Xl[Xl.camera == cam]
+            m = m[_in_poly(m.cx.to_numpy(), m.cy.to_numpy(), poly)][["track", "t"]].drop_duplicates()
+            sides.append(m)
+        A, B = sides
+        if A.empty or B.empty:
+            continue
+        na, nb = A.groupby("t").size(), B.groupby("t").size()
+        both = A.merge(B, on="t", suffixes=("_a", "_b"))
+        pres = both.groupby(["track_a", "track_b"]).size()
+        uniq = both[both.t.map(na).eq(1) & both.t.map(nb).eq(1)]
+        u = uniq.groupby(["track_a", "track_b"]).agg(n_s=("t", "size"), t_mid=("t", "median"))
+        u = u[u.n_s >= p.cross_min_s]
+        if u.empty:
+            continue
+        in_a, in_b = A.groupby("track").size(), B.groupby("track").size()
+        for (ta, tb), r in u.iterrows():
+            share = pres[(ta, tb)] / min(in_a[ta], in_b[tb])
+            if share < CROSS_MIN_PRESENCE_OVERLAP:
+                continue
+            rows.append((node_at(ta, r.t_mid, T, switched, in_node, out_node),
+                         node_at(tb, r.t_mid, T, switched, in_node, out_node),
+                         ta, tb, int(r.n_s)))
+    if not rows:
+        return pd.DataFrame(columns=EDGE_COLS)
+    R = pd.DataFrame(rows, columns=["a_node", "b_node", "a_track", "b_track", "n_s"])
+    return R.assign(kind="cross_camera", weight=p.cross_weight, crowded=False,
+                    gap_s=0.0, dist=np.nan, cos=np.nan)[EDGE_COLS]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 9. Propagation
+# ─────────────────────────────────────────────────────────────────────────────
+
+class CowPlaces:
+    """Where each cow has been placed so far, to refuse an assignment that would
+    put her in two places at once, or move her faster than a cow walks."""
+
+    def __init__(self, T, N, P, zones, S):
+        self.T, self.N, self.c = T, N, S.constraints
+        self.dup = set(zip(P.loc[P.duplicate, "chain_a"], P.loc[P.duplicate, "chain_b"])) if len(P) else set()
+        self.zones = zones
+        self.partners = {(z.camera_a, z.camera_b) for z in config.params().camera_topology}
+        self.partners |= {(b, a) for a, b in self.partners}
+        self.transit = {}
+        for k, v in vars(self.c.transit_s).items() if isinstance(self.c.transit_s, SimpleNamespace) \
+                else (self.c.transit_s or {}).items():
+            a, _, b = k.partition("|")
+            self.transit[(a, b)] = self.transit[(b, a)] = float(v)
+        self.places: dict[int, list[int]] = {}
+
+    def _zone(self, track, cam, partner) -> float:
+        s = self.zones.get((cam, partner))
+        return float(s.get(track, 0.0)) if s is not None else 0.0
+
+    def clash(self, cow: int, node: int) -> str | None:
+        N, T, c = self.N, self.T, self.c
+        t0, t1, cam, tr = N.t0.iat[node], N.t1.iat[node], N.camera.iat[node], N.track.iat[node]
+        for m in self.places.get(cow, ()):
+            a0, a1, cam2, tr2 = N.t0.iat[m], N.t1.iat[m], N.camera.iat[m], N.track.iat[m]
+            if a1 < t0 - 600 or a0 > t1 + 600 or tr2 == tr:
+                continue
+            ov = min(t1, a1) - max(t0, a0)
+            if cam2 == cam:
+                pair = tuple(sorted((int(N.chain.iat[node]), int(N.chain.iat[m]))))
+                if ov > c.same_camera_max_overlap_s and pair not in self.dup:
+                    return f"same_camera_overlap:{T.key.iat[tr2]}"
+                if ov <= 0:
+                    early, late = (tr2, tr) if a1 <= t0 else (tr, tr2)
+                    gap = max(t0, a0) - min(t1, a1)
+                    size = (T.end_size.iat[early] + T.start_size.iat[late]) / 2
+                    d = np.hypot(T.start_cx.iat[late] - T.end_cx.iat[early],
+                                 T.start_cy.iat[late] - T.end_cy.iat[early]) / size
+                    if d > c.max_speed_base + c.max_speed_body_per_s * gap:
+                        return f"too_fast:{T.key.iat[tr2]}"
+            else:
+                if ov > c.camera_clock_tolerance_s:
+                    if not ((cam, cam2) in self.partners
+                            and self._zone(tr, cam, cam2) >= c.min_zone_share
+                            and self._zone(tr2, cam2, cam) >= c.min_zone_share):
+                        return f"two_cameras:{T.key.iat[tr2]}"
+                elif (cam, cam2) in self.transit and -ov < self.transit[(cam, cam2)]:
+                    return f"transit:{T.key.iat[tr2]}"
+        return None
+
+    def add(self, cow: int, node: int) -> None:
+        self.places.setdefault(cow, []).append(node)
+
+
+def propagate(N, edges, anchors, T, P, zones, gl, S, blocked: set) -> tuple:
+    """Best-first spread from every anchor at once: the most confident
+    (cow, node) is placed first; each link multiplies the confidence by its
+    weight (and by huddle.factor in a crowd). A spread stops below min_conf,
+    after max_hops links between chains (reconnect, cross-camera), beyond
+    max_reach_s from its anchor, at a cow not in the group that day, and where
+    the cow is already placed elsewhere at that time. A node reached by two
+    cows within contest_margin is 'contested' (the caller blocks it and runs
+    again)."""
+    import heapq
+    p, h = S.propagation, S.huddle
+    adj: dict[int, list] = {}
+    for e in edges.itertuples(index=False):
+        w = e.weight * (h.factor if e.crowded else 1.0)
+        hop = e.kind in ("reconnect", "cross_camera")
+        adj.setdefault(int(e.a_node), []).append((int(e.b_node), w, hop, e.kind))
+        adj.setdefault(int(e.b_node), []).append((int(e.a_node), w, hop, e.kind))
+    t0, t1 = N.t0.to_numpy(), N.t1.to_numpy()
+    places = CowPlaces(T, N, P, zones, S)
+    best = {}                                  # node → assignment dict
+    contested: set[int] = set()
+    conflicts = []
+    stops = {"min_conf": 0, "max_hops": 0, "max_reach_s": 0}
+    group_ok: dict = {}
+    heap, seq = [], 0
+    for a in anchors.itertuples(index=False):
+        heapq.heappush(heap, (-a.conf, -a.prio, seq, int(a.node), int(a.cow), a.source, a.anchor_id,
+                              0, 0, float(a.at0), float(a.at1), "anchor", -1))
+        seq += 1
+    while heap:
+        nc, npr, _, node, cow, src, aid, hops, links, at0, at1, via, frm = heapq.heappop(heap)
+        conf = -nc
+        if node in blocked:
+            continue
+        if node in best:
+            b = best[node]
+            if b["cow_id"] != cow and conf >= b["confidence"] - p.contest_margin:
+                contested.add(node)
+            continue
+        d = day_of(t0[node])
+        if gl is not None:
+            key = (cow, d)
+            if key not in group_ok:
+                cows = gl.cows_on(d)
+                group_ok[key] = cows is None or cow in cows
+            if not group_ok[key]:
+                conflicts.append((node, cow, conf, src, aid, "cow_not_in_group_that_day"))
+                continue
+        why = places.clash(cow, node)
+        if why:
+            conflicts.append((node, cow, conf, src, aid, why))
+            continue
+        places.add(cow, node)
+        best[node] = {"cow_id": cow, "confidence": conf,
+                      "source": src if via == "anchor" else "spread", "anchor_source": src,
+                      "anchor_id": aid, "hops": hops, "links": links,
+                      "reach_s": max(0.0, t0[node] - at1, at0 - t1[node]), "via": via,
+                      "from_node": frm}
+        for nb, w, hop, kind in adj.get(node, ()):
+            if nb in best or nb in blocked:
+                continue
+            c2, h2 = conf * w, hops + int(hop)
+            reach = max(0.0, t0[nb] - at1, at0 - t1[nb])
+            if c2 < p.min_conf:
+                stops["min_conf"] += 1
+            elif h2 > p.max_hops:
+                stops["max_hops"] += 1
+            elif reach > p.max_reach_s:
+                stops["max_reach_s"] += 1
+            else:
+                heapq.heappush(heap, (-c2, npr, seq, nb, cow, src, aid, h2, links + 1, at0, at1, kind, node))
+                seq += 1
+    return best, contested, conflicts, stops
+
+
+def anchor_table(L, M, N, T, ch, switched, in_node, out_node, S) -> pd.DataFrame:
+    """Anchors as (node, cow, confidence): a hand label names the node holding
+    the labelled frame (only that side of a switched track); a collar match
+    names every node of its chain except the halves of switched tracks."""
+    rows = []
+    for r in L[L.status == "anchor"].itertuples():
+        k = int(r.track)
+        n = node_at(k, r.t_label, T, switched, in_node, out_node)
+        rows.append((n, r.cow_id, S.labels.anchor_conf, 1.0, "label", r.key,
+                     N.t0.iat[n], N.t1.iat[n]))
+    if len(M):
+        for r in M[M.status == "anchor"].itertuples():
+            tracks = T.index[T.chain == r.chain]
+            for k in tracks:
+                if switched[k] or in_node[k] < 0:
+                    continue
+                rows.append((int(in_node[k]), int(r.best_aid), S.collar.anchor_conf, float(r.best_r),
+                             "collar", f"chain:{r.chain}", r.t_start, r.t_end))
+    return pd.DataFrame(rows, columns=["node", "cow", "conf", "prio", "source", "anchor_id", "at0", "at1"])
+
+
+def holdout_check(L, N, A, T, switched, in_node, out_node) -> tuple[pd.DataFrame, dict]:
+    H = L[(L.status == "held_out")].copy()
+    if H.empty:
+        return H, {"n": 0}
+    H["node"] = [node_at(int(r.track), r.t_label, T, switched, in_node, out_node)
+                 for r in H.itertuples()]
+    a = A.set_index("node")
+    H["assigned"] = a.cow_id.reindex(H.node).to_numpy()
+    for c in ("confidence", "source", "anchor_source", "anchor_id", "reach_s", "hops", "links", "via"):
+        H[c] = a[c].reindex(H.node).to_numpy()
+    H["outcome"] = np.where(pd.isna(H.assigned), "none",
+                            np.where(H.assigned == H.cow_id, "right", "wrong"))
+
+    def summ(d):
+        n_r, n_w = int((d.outcome == "right").sum()), int((d.outcome == "wrong").sum())
+        return {"n": int(len(d)), "right": n_r, "wrong": n_w, "none": int((d.outcome == "none").sum()),
+                "precision": round(n_r / (n_r + n_w), 3) if n_r + n_w else None,
+                "coverage": round((n_r + n_w) / len(d), 3) if len(d) else None}
+    out = summ(H)
+    out["by_source"] = {s: summ(d) for s, d in H[H.outcome != "none"].groupby("anchor_source")}
+    bins = [-1, 0, 60, 300, 1800, np.inf]
+    names = ["on_anchor_time", "≤1 min", "1–5 min", "5–30 min", ">30 min"]
+    rb = pd.cut(H.reach_s, bins, labels=names)
+    out["by_reach"] = {str(k): summ(d) for k, d in H[H.outcome != "none"].groupby(rb, observed=True)}
+    return H, out
+
+
+def solve_part2(T, ch, C, X, P, emb, S, L, gl, collar, out: Path, timings: dict) -> dict:
+    t0 = time.time()
+    switched = switch_flags(T, S.labels)
+    N, in_node, out_node = build_nodes(T, switched)
+    crowd, huddles = crowding(T, X, S.huddle)
+    zones = track_zone_shares(T, X)
+    timings["nodes_crowding_s"] = round(time.time() - t0, 1)
+
+    t0 = time.time()
+    M = collar_matches(T, ch, X, L, gl, S, collar, switched) if S.collar.enabled else \
+        pd.DataFrame(columns=COLLAR_COLS)
+    timings["collar_s"] = round(time.time() - t0, 1)
+
+    t0 = time.time()
+    edges = pd.concat([stitch_edges(C, T, in_node, out_node, crowd, S),
+                       reconnect_edges(T, ch, emb, in_node, out_node, crowd, S),
+                       cross_edges(T, X, switched, in_node, out_node, S)], ignore_index=True)
+    edges = edges[(edges.a_node >= 0) & (edges.b_node >= 0)]
+    anchors = anchor_table(L, M, N, T, ch, switched, in_node, out_node, S)
+    best, contested, conflicts, stops = propagate(N, edges, anchors, T, P, zones, gl, S, set())
+    first_contested = set(contested)
+    if contested:
+        best, contested2, conflicts, stops = propagate(N, edges, anchors, T, P, zones, gl, S, contested)
+        contested |= contested2
+    timings["propagation_s"] = round(time.time() - t0, 1)
+
+    # ── tables ───────────────────────────────────────────────────────────────
+    A = N.reset_index()
+    A["key"] = T.key.to_numpy()[A.track]
+    A["session_id"] = T.session_id.to_numpy()[A.track]
+    A["temp_id"] = T.temp_id.to_numpy()[A.track]
+    a = pd.DataFrame.from_dict(best, orient="index")
+    for c in ("cow_id", "confidence", "source", "anchor_source", "anchor_id", "hops", "links",
+              "reach_s", "via", "from_node"):
+        A[c] = a[c].reindex(A.node).to_numpy() if len(a) else np.nan
+    A["cow_id"] = A.cow_id.astype("Int64")
+    A["contested"] = A.node.isin(contested)
+    A["from_key"] = A.from_node.map(lambda n: A.key.iat[int(n)] if pd.notna(n) and n >= 0 else None)
+    A["duration_s"] = A.t1 - A.t0
+    A = A[["node", "key", "session_id", "temp_id", "camera", "chain", "part", "t0", "t1",
+           "duration_s", "cow_id", "confidence", "source", "anchor_source", "anchor_id", "hops",
+           "links", "reach_s", "via", "from_key", "contested"]]
+    A.to_parquet(out / "identity_assignments.parquet", index=False)
+
+    H, hold = holdout_check(L, N, A, T, switched, in_node, out_node)
+    L.to_parquet(out / "labels.parquet", index=False)
+    if len(H):
+        H.to_parquet(out / "holdout_check.parquet", index=False)
+    M.to_parquet(out / "collar_matches.parquet", index=False)
+    E = edges.assign(a_key=T.key.to_numpy()[edges.a_track.astype(int)],
+                     b_key=T.key.to_numpy()[edges.b_track.astype(int)])
+    E.to_parquet(out / "propagation_links.parquet", index=False)
+    anchors.assign(key=T.key.to_numpy()[N.track.to_numpy()[anchors.node.astype(int)]]) \
+        .to_parquet(out / "anchors.parquet", index=False)
+    K = pd.DataFrame(conflicts, columns=["node", "cow_id", "confidence", "anchor_source",
+                                         "anchor_id", "reason"])
+    K["key"] = T.key.to_numpy()[N.track.to_numpy()[K.node.astype(int)]] if len(K) else []
+    K.to_parquet(out / "conflicts.parquet", index=False)
+    huddles.to_parquet(out / "huddles.parquet", index=False)
+
+    # ── counts for run.json ──────────────────────────────────────────────────
+    total = float(A.duration_s.sum())
+    got = A[A.cow_id.notna()]
+    lab_ok = M[(M.label_cows == 1) & M.best_r.notna()] if len(M) else M
+    info = {
+        "nodes": {"tracks_kept": int((~T.noise).sum()), "switched_tracks": int(switched.sum()),
+                  "nodes": int(len(N))},
+        "labels": {"tracks_labelled": int(len(L)), "cows": int(L.cow_id.nunique()),
+                   "by_status": {k: int(v) for k, v in L.status.value_counts().items()}},
+        "collar": {
+            "enabled": bool(S.collar.enabled), "data_rows": int(len(collar)) if collar is not None else 0,
+            "chains_scored": int(M.best_r.notna().sum()) if len(M) else 0,
+            "accepted": int(M.accepted.sum()) if len(M) else 0,
+            "by_status": {k: int(v) for k, v in M.status.value_counts().items()} if len(M) else {},
+            "labelled_chains_one_cow": int(len(lab_ok)),
+            "labelled_best_is_label": int((lab_ok.best_aid == lab_ok.label_cow).sum()) if len(lab_ok) else 0,
+            "labelled_true_rank": _q(lab_ok.true_rank) if len(lab_ok) else None,
+            "labelled_accepted": int(lab_ok.accepted.sum()) if len(lab_ok) else 0,
+            "labelled_accepted_correct": int((lab_ok.accepted & (lab_ok.best_aid == lab_ok.label_cow)).sum())
+                                         if len(lab_ok) else 0,
+            "threshold_grid": collar_threshold_grid(M) if len(M) else [],
+        },
+        "links": {k: int(v) for k, v in edges.kind.value_counts().items()}
+                 | {"crowded": int(edges.crowded.sum())},
+        "anchors": {k: int(v) for k, v in anchors.source.value_counts().items()},
+        "propagation": {
+            "nodes_with_cow": int(len(got)),
+            "cow_time_share": round(float(got.duration_s.sum()) / total, 4) if total else 0.0,
+            "cow_time_share_by_source": {k: round(float(v) / total, 4)
+                                         for k, v in got.groupby("source").duration_s.sum().items()},
+            "cows_identified": int(got.cow_id.nunique()),
+            "contested_nodes": int(len(contested)), "contested_first_pass": int(len(first_contested)),
+            "conflicts": {k: int(v) for k, v in (K.reason.str.split(":").str[0].value_counts().items()
+                                                 if len(K) else [])},
+            "stopped_by": stops,
+            "confidence": _q(got.confidence),
+            "reach_s": _q(got.reach_s),
+        },
+        "huddles": {"crowded_share_of_box_seconds": round(float(
+            (huddles.crowded_share * huddles.boxes_per_s).sum() / max(huddles.boxes_per_s.sum(), 1e-9)), 4)},
+        "holdout_check": hold,
+    }
+    return info
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Run
 # ─────────────────────────────────────────────────────────────────────────────
@@ -469,7 +1254,10 @@ def _write_chains(ch: pd.DataFrame, path: Path) -> None:
     pq.write_table(pa.table(cols), path, compression="zstd")
 
 
-def run(sessions, settings_path: Path, out_root: Path) -> Path:
+def run(sessions, settings_path: Path, out_root: Path, identities: dict | None = None) -> Path:
+    """identities: None → part 1 only; else {"labels", "group_list", "collar_dir",
+    "no_collar"} — where to read the hand labels, group lists and collar data
+    (None = Drive)."""
     S, raw = load_settings(settings_path)
     t_all = time.time()
     timings = {}
@@ -520,6 +1308,28 @@ def run(sessions, settings_path: Path, out_root: Path) -> Path:
 
     T[["key", "session_id", "temp_id", "camera", "t_start", "t_end", "duration_s", "n_rows",
        "eff_frames", "chain", "chain_pos", "noise"]].to_parquet(out / "tracks.parquet", index=False)
+
+    part2 = None
+    if identities is not None:
+        t0 = time.time()
+        gl = load_group_list(identities.get("group_list"))
+        if gl is None:
+            log("WARNING: no group list — cow ids are not checked against the group, "
+                "and collar matching scores every collar")
+        L = label_table(load_label_rows(identities.get("labels")), T, gl, S.labels)
+        log(f"labels: {len(L)} labelled tracks, " + ", ".join(
+            f"{v} {k}" for k, v in L.status.value_counts().items()))
+        collar = None
+        if S.collar.enabled and not identities.get("no_collar"):
+            days = sorted({day_of(v) for v in ch.loc[~ch.noise & (ch.duration_s >= S.collar.min_chain_s),
+                                                      "t_start"]})
+            collar = load_collar(days, collar_params(S).signal, identities.get("collar_dir"))
+            if collar is None:
+                log("collar: no collar data for these days — no collar anchors")
+            else:
+                log(f"collar: {len(collar):,} rows, {collar.AnimalId.nunique()} animals")
+        timings["identity_inputs_s"] = round(time.time() - t0, 1)
+        part2 = solve_part2(T, ch, C, X, P, emb, S, L, gl, collar, out, timings)
     _write_chains(ch, out / "chains.parquet")
     Ck = C.assign(key_a=T.key.to_numpy()[C.a.to_numpy()], key_b=T.key.to_numpy()[C.b.to_numpy()])
     Ck.to_parquet(out / "stitch_candidates.parquet", index=False)
@@ -547,7 +1357,7 @@ def run(sessions, settings_path: Path, out_root: Path) -> Path:
     dec = Ck.groupby(["tier", "decision"]).size()
     info = {
         "run_id": run_id, "created": datetime.now().isoformat(timespec="seconds"),
-        "part": 1,
+        "part": 2 if part2 is not None else 1,
         "settings_file": str(settings_path),
         "sessions": [{"session_id": sid, "camera": inf["session"]["camera_id"],
                       "start": inf["session"]["start_dt"], "end": inf["session"]["end_dt"],
@@ -578,6 +1388,7 @@ def run(sessions, settings_path: Path, out_root: Path) -> Path:
                          "cos": _q(linked.loc[linked.tier == tier, "cos"])}
                   for tier in ("short", "still")},
         "constraints": cst,
+        "identities": part2,
         "timings": timings | {"total_s": round(time.time() - t_all, 1)},
     }
     (out / "run.json").write_text(json.dumps(info, indent=2, ensure_ascii=False, default=str))
@@ -587,6 +1398,19 @@ def run(sessions, settings_path: Path, out_root: Path) -> Path:
         f"({f['noise_track_seconds_share']:.1%} of track-seconds) → {f['chains_kept']:,} chains kept")
     log(f"track-seconds in chains ≥ 10 min: {info['chains']['track_seconds_in_chains_ge_10min']:.1%}, "
         f"≥ 1 h: {info['chains']['track_seconds_in_chains_ge_1h']:.1%}")
+    if part2 is not None:
+        pr, hc = part2["propagation"], part2["holdout_check"]
+        log(f"identities: {pr['nodes_with_cow']:,} tracks named, {pr['cow_time_share']:.1%} of kept "
+            f"track-time, {pr['cows_identified']} cows; by source " + ", ".join(
+                f"{k} {v:.1%}" for k, v in pr["cow_time_share_by_source"].items()))
+        cl = part2["collar"]
+        if cl["chains_scored"]:
+            log(f"collar: {cl['chains_scored']} chains scored, {cl['accepted']} accepted; on chains with "
+                f"one labelled cow: best = label {cl['labelled_best_is_label']}/{cl['labelled_chains_one_cow']}, "
+                f"accepted {cl['labelled_accepted']} of which right {cl['labelled_accepted_correct']}")
+        if hc.get("n"):
+            log(f"held-out labels: {hc['n']} — right {hc['right']}, wrong {hc['wrong']}, none {hc['none']} "
+                f"(precision {hc['precision']}, coverage {hc['coverage']})")
     log(f"run folder: {out}  ({info['timings']['total_s']} s)")
     return out
 
@@ -612,7 +1436,17 @@ def main() -> int:
     ap.add_argument("--settings", default=str(DEFAULT_CONFIG), help="identity.yaml (default %(default)s)")
     ap.add_argument("--out", default=str(DEFAULT_RUNS), help="runs folder (default %(default)s)")
     ap.add_argument("--upload", action="store_true", help="copy the run folder to Drive")
-    ap.add_argument("--params", default=None, help="params.yaml (camera topology)")
+    ap.add_argument("--params", default=None, help="params.yaml (camera topology, collar matcher)")
+    ap.add_argument("--stitch-only", action="store_true",
+                    help="part 1 only: no labels, collar matching or propagation")
+    ap.add_argument("--labels", default=None, metavar="DIR",
+                    help="hand labels from a local folder of <session_id>.csv (default: Drive)")
+    ap.add_argument("--group-list", default=None, metavar="FILE",
+                    help="daily group list CSV, or a folder of them (default: Drive)")
+    ap.add_argument("--collar-dir", default=None, metavar="DIR",
+                    help="collar CSVs (behavior_data_*.csv / kinetic_data_*.csv) from a local folder "
+                         "(default: Drive, via drive_manager's day cache)")
+    ap.add_argument("--no-collar", action="store_true", help="skip collar matching")
     args = ap.parse_args()
     config.init(args.params)
     root = Path(args.summaries).expanduser()
@@ -623,7 +1457,9 @@ def main() -> int:
         log(f"no session summaries in {root}" + (f" for {args.days}" if args.days else "")
             + " — run with --sync, or summarize_session.py first")
         return 1
-    out = run(sessions, Path(args.settings), Path(args.out))
+    ident = None if args.stitch_only else {"labels": args.labels, "group_list": args.group_list,
+                                           "collar_dir": args.collar_dir, "no_collar": args.no_collar}
+    out = run(sessions, Path(args.settings), Path(args.out), ident)
     if args.upload:
         upload_run(out)
     return 0
