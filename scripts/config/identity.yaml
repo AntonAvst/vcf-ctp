@@ -52,8 +52,9 @@ constraints:
 labels:
   # Hand labels from display_tracks.py (identity/labels/<session_id>.csv on Drive).
   anchor_conf: 1.0
-  holdout_share: 0.2        # this share of labels is never an anchor: the test set (Thu 24)
+  holdout_share: 0.2        # this share of labels is never an anchor: the test set
   holdout_by: track         # track: a random 20% of labelled tracks · cow: all labels of 20% of cows
+                            #   (--holdout-by overrides this for one run)
   holdout_seed: "thesis-2026"   # the draw is a hash of (seed, track or cow), so it stays the same
                             #   for old labels when new ones are added
   # A labelled track that looks like two cows (summarize_session's split statistics,
@@ -71,13 +72,30 @@ collar:
   # and the permutation test from params.yaml kinetic_match). Acceptance:
   enabled: true
   min_chain_s: 1800         # chains shorter than this have too few collar windows (behaviour ~90 s)
-  null_pad_s: 14400         # the wrong-time test slides the chain over collar data this far around
-                            #   it (sliding within the chain's own 30–60 min gave p far too small:
-                            #   6 false matches at p = 0.005 in a synthetic test)
+  null_pad_s: 14400         # the wrong-time test slides the chain over collar data this far either side
   anchor_conf: 0.9          # a hand label (1.0) beats a collar match where they disagree
-  corr_threshold: 0.35      # PROVISIONAL (17 Jun calibration): r of the best cow
-  min_margin: 0.10          # PROVISIONAL: best r − runner-up r
-  max_p: 0.01               # permutation p of the best r (wrong-time test)
+  corr_threshold: 0.35      # checked on 12 Jul labelled chains (21 Dec): kept
+  min_margin: 0.10          # best r − runner-up r
+  max_p: 0.01               # permutation p of the best r (wrong-time test); 0.05 adds 2 chains, 1 wrong
+  # Joined stretches (after each spread): each cow's named units on one camera,
+  # joined while the gaps are ≤ stretch_gap_s, are checked against the collars
+  # (confirmed → anchor; another cow accepted → those spread names dropped), and
+  # unnamed chains joined along reconnect links are scored as new candidates.
+  # Longer stretches match better (12 Jul: 3% accepted under 1 h, 15% at 2–4 h).
+  stretch_rounds: 2         # 0 = off
+  stretch_gap_s: 600
+
+appearance:
+  # Appearance anchors: a unit is named after the hand-labelled tracks it looks
+  # most like — same camera, within window_s, max cosine over the pose slots
+  # (camera mode × posture × facing) both have. 12 Jul labels: right 59% of the
+  # time, 39 of 41 when the best cow beats the runner-up by ≥ 0.05; across
+  # cameras or beyond 1 h it fails. Never held-out labels as references.
+  enabled: true
+  window_s: 3600
+  min_eff: 10.0             # effective frames a slot embedding needs
+  min_margin: 0.05          # best cow − runner-up; a unit with one cow nearby is never named
+  anchor_conf: 0.85         # below a hand label (1.0) and a collar match (0.9)
 
 huddle:
   # Crowds: where the tracker swaps cows most. A box is crowded in a second when
@@ -86,8 +104,7 @@ huddle:
   min_neighbours: 2
   edge_window_s: 30         # a link is 'crowded' when the end of one track or the start of the
   min_share: 0.5            #   next is crowded for at least this share of these seconds
-  factor: 0.5               # a crowded link's weight is multiplied by this: with min_conf 0.5 it ends
-                            #   the spread (12 Jul labelled links: wrong 5 of 11 in crowds, 2 of 16 outside)
+  factor: 0.5               # a crowded link's weight is multiplied by this (ends the spread)
 
 propagation:
   # Each known cow spreads from its anchor along links; confidence = anchor

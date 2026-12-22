@@ -24,13 +24,21 @@ PART 2 — identities (skipped with --stitch-only):
   7. anchors     hand labels (minus a held-out share, kept for the test) name the
                  side of the track holding the labelled frame; long chains are
                  matched to collars (kinetic_match.py scoring, candidates = the
-                 group that day); a hand label overrules a collar match
+                 group that day); a hand label overrules a collar match;
+                 appearance: a unit that looks clearly more like one labelled
+                 cow than any other on the same camera within an hour (pose-slot
+                 embeddings) is named after her
   8. links       part 1's links, chain → later chain on one camera (walking speed,
                  alike, mutual best), and two cameras' shared zones
   9. spread      best-first from all anchors; confidence falls at each link (much
                  more in a crowd); stops at min_conf, max_hops, max_reach_s, a cow
                  not in the group that day, a cow already somewhere else then, and
                  where two cows arrive about equally sure
+ 10. collar rounds  each cow's named units on one camera are joined into stretches
+                 and checked against the collars (confirmed → anchor; another cow
+                 accepted → the stretch's spread names are dropped); unnamed chains
+                 joined along reconnect links are scored as new candidates; then
+                 spread again (collar.stretch_rounds times at most)
 
 Each run writes a folder (default ~/thesis_workspace/identity/runs/<run_id>/):
   tracks.parquet            every raw track: its chain, position in it
@@ -48,9 +56,12 @@ Each run writes a folder (default ~/thesis_workspace/identity/runs/<run_id>/):
                             from the anchor, contested flag
   labels.parquet            every labelled track: status (anchor, held_out, ...)
   holdout_check.parquet     held-out labels against what the solve gave them
-  collar_matches.parquet    every chain scored against the collars: best cow, r,
-                            margin, p, accepted, and for labelled chains the
-                            labelled cow's r and rank
+  collar_matches.parquet    every chain (round 0) and stretch (round ≥ 1) scored against
+                            the collars: best cow, r, margin, p, accepted, status; for
+                            stretches the named cow's r and rank and the unit keys; for
+                            labelled ones the labelled cow's r and rank
+  appearance_matches.parquet every unit compared with the labelled tracks nearby: best
+                            and runner-up cow, cosines, margin, accepted
   anchors.parquet           every anchor placed
   propagation_links.parquet every link propagation may follow, with weight and
                             crowded flag
@@ -67,6 +78,7 @@ Usage (from scripts/):
     python3 solve_identities.py --upload                    # also copy the run folder to Drive
     python3 solve_identities.py --days 2026-07-12 --no-collar   # labels only
     python3 solve_identities.py --stitch-only               # part 1 only
+    python3 solve_identities.py --days 2026-07-12 --holdout-by cow   # test on whole held-out cows
     # local copies instead of Drive:
     python3 solve_identities.py --labels DIR --group-list FILE --collar-dir DIR
 """
@@ -123,8 +135,9 @@ REQUIRED = {
                     "min_zone_share", "transit_s"],
     "labels": ["anchor_conf", "holdout_share", "holdout_by", "holdout_seed",
                "switch_min_eff", "switch_min_gap", "switch_min_frac", "switch_max_interleave"],
+    "appearance": ["enabled", "window_s", "min_eff", "min_margin", "anchor_conf"],
     "collar": ["enabled", "min_chain_s", "null_pad_s", "anchor_conf", "corr_threshold",
-               "min_margin", "max_p"],
+               "min_margin", "max_p", "stretch_rounds", "stretch_gap_s"],
     "huddle": ["near_dist", "min_neighbours", "edge_window_s", "min_share", "factor"],
     "propagation": ["stitch_weight_short", "stitch_weight_still", "reconnect_max_gap_s",
                     "reconnect_min_cos", "reconnect_margin", "reconnect_weight", "cross_min_s",
@@ -183,16 +196,18 @@ def find_sessions(root: Path, days: list[str] | None) -> list[tuple[str, Path, d
 
 def load_inputs(sessions):
     """→ tracks (one row per raw track, index = track number), embeddings
-    (day / night matrices + effective frames), per-second rows."""
-    T, E, X = [], [], []
+    (day / night matrices + effective frames), per-second rows, and the pose-slot
+    embeddings (one row per track, camera mode and pose slot)."""
+    T, E, X, SL = [], [], [], []
     for sid, d, info in sessions:
         cam = info["session"]["camera_id"]
         s = pd.read_parquet(d / "track_summary.parquet")
         s["camera"] = cam
         T.append(s)
-        e = pd.read_parquet(d / "track_embeds.parquet", filters=[("kind", "=", "track")])
+        e = pd.read_parquet(d / "track_embeds.parquet", filters=[("kind", "in", ["track", "slot"])])
         e["session_id"] = sid
-        E.append(e)
+        SL.append(e[e["kind"] == "slot"])
+        E.append(e[e["kind"] == "track"])
         x = pd.read_parquet(d / "track_seconds.parquet",
                             columns=["temp_id", "t", "cx", "cy", "w", "h"])
         x["session_id"] = sid
@@ -228,7 +243,22 @@ def load_inputs(sessions):
     X = X.dropna(subset=["track"])
     X["track"] = X["track"].astype(np.int64)
     X["camera"] = T["camera"].to_numpy()[X["track"].to_numpy()]
-    return T, emb, X[["track", "camera", "t", "cx", "cy", "w", "h"]]
+
+    SL = pd.concat(SL, ignore_index=True) if SL else pd.DataFrame()
+    slots = SimpleNamespace(track=np.empty(0, np.int64), key=np.empty(0, np.int64),
+                            n_eff=np.empty(0, np.float32), vec=np.empty((0, EMBED_DIM), np.float32))
+    if len(SL):
+        tr = idx.reindex(pd.MultiIndex.from_frame(SL[["session_id", "temp_id"]])).to_numpy()
+        ok = ~pd.isna(tr)
+        SL = SL[ok]
+        vec = np.stack(SL["embed"].to_numpy()).astype(np.float32)
+        vec /= np.maximum(np.linalg.norm(vec, axis=1, keepdims=True), 1e-8)
+        slots = SimpleNamespace(
+            track=tr[ok].astype(np.int64),
+            key=(SL["modality"].eq("night").to_numpy().astype(np.int64) * 100
+                 + SL["slot"].to_numpy().astype(np.int64)),          # camera mode × pose slot
+            n_eff=SL["n_eff"].to_numpy(np.float32), vec=vec)
+    return T, emb, X[["track", "camera", "t", "cx", "cy", "w", "h"]], slots
 
 
 def pair_cos(emb, a: np.ndarray, b: np.ndarray, min_eff: float) -> np.ndarray:
@@ -362,7 +392,7 @@ def chain_table(T: pd.DataFrame, emb, X: pd.DataFrame, n) -> pd.DataFrame:
         "camera": g.camera.first(),
         "t_start": g.t_start.min(), "t_end": g.t_end.max(),
         "n_tracks": g.size(), "n_rows": g.n_rows.sum(), "eff_frames": g.eff_frames.sum(),
-        "first_key": g.apply(lambda d: d.sort_values("t_start").key.iloc[0]),
+        "first_key": T.sort_values("t_start").groupby("chain").key.first(),
         "sessions": g.session_id.nunique(),
     })
     ch["duration_s"] = ch.t_end - ch.t_start
@@ -723,72 +753,90 @@ def track_zone_shares(T: pd.DataFrame, X: pd.DataFrame) -> dict:
 # 7. Collar anchors
 # ─────────────────────────────────────────────────────────────────────────────
 
-COLLAR_COLS = ["chain", "camera", "t_start", "t_end", "duration_s", "n_candidates", "best_aid",
-               "best_r", "second_aid", "second_r", "margin", "p_value", "n_bins", "offset_s",
-               "accepted", "reason", "label_cow", "label_n", "label_cows", "label_agrees",
-               "true_r", "true_rank", "status"]
+COLLAR_COLS = ["round", "kind", "stretch", "chain", "camera", "t_start", "t_end", "duration_s",
+               "n_units", "named_cow", "n_candidates", "best_aid", "best_r", "second_aid", "second_r",
+               "margin", "p_value", "n_bins", "offset_s", "accepted", "reason", "named_r", "named_rank",
+               "label_cow", "label_n", "label_cows", "label_agrees", "true_r", "true_rank", "status"]
 
 
-def collar_matches(T, ch, X, L, gl, S, collar: pd.DataFrame | None, switched) -> pd.DataFrame:
-    """Compare each long chain's movement (per-second box centres) with the
-    collar activity of every cow in the group that day — kinetic_match.py's
-    scoring: per collar window, best clock offset, permutation test at the
-    wrong times. Chains holding hand labels also record where the labelled cow
-    ranked (true_r, true_rank): the check of whether collars name cows at all."""
-    import kinetic_match as kmm
-    km = collar_params(S)
-    live = ch[~ch.noise & (ch.duration_s >= S.collar.min_chain_s)]
-    if collar is None or collar.empty or live.empty:
-        return pd.DataFrame(columns=COLLAR_COLS)
-    activity = (kmm.behavior_activity(collar, km.behavior_weights) if km.signal == "behavior"
-                else kmm.kinetic_activity(collar))
-    chain_of = T.chain.to_numpy()[X.track.to_numpy()]
-    Xc = X.assign(chain=chain_of)
-    Xc = Xc[Xc.chain.isin(live.index)]
-    lab = L[L.track.notna()].assign(chain=lambda d: T.chain.to_numpy()[d.track.astype(int)])
-    per_day = {}
-    rows = []
-    for cid, g in Xc.groupby("chain"):
-        r = live.loc[cid]
-        day = day_of(r.t_start)
-        if day not in per_day:
-            cands = gl.cows_on(day) if gl is not None else None
-            act = activity[activity.AnimalId.isin(cands)] if cands else activity
-            per_day[day] = kmm.collar_windows(act)
-        cw_all = per_day[day]
-        g = g.sort_values("t").drop_duplicates("t")
-        rec = {"chain": cid, "camera": r.camera, "t_start": r.t_start, "t_end": r.t_end,
-               "duration_s": r.duration_s}
-        labs = lab[lab.chain == cid]
-        cows = labs.cow_id.value_counts()
-        rec.update(label_cow=int(cows.index[0]) if len(cows) else np.nan, label_n=int(len(labs)),
-                   label_cows=int(len(cows)))
+class CollarScorer:
+    """Scores a stretch of one camera's per-second positions against the collar
+    activity of every cow in the group that day (kinetic_match.py's scoring: per
+    collar window, best clock offset, permutation test at the wrong times)."""
+
+    def __init__(self, collar: pd.DataFrame, gl, S):
+        import kinetic_match as kmm
+        self.kmm, self.km, self.gl, self.pad = kmm, collar_params(S), gl, S.collar.null_pad_s
+        self.activity = (kmm.behavior_activity(collar, self.km.behavior_weights)
+                         if self.km.signal == "behavior" else kmm.kinetic_activity(collar))
+        self.per_day = {}
+
+    def score(self, t, cx, cy, t_start, t_end) -> tuple[dict, pd.DataFrame | None]:
+        kmm, km = self.kmm, self.km
+        day = day_of(t_start)
+        if day not in self.per_day:
+            cands = self.gl.cows_on(day) if self.gl is not None else None
+            act = self.activity[self.activity.AnimalId.isin(cands)] if cands else self.activity
+            self.per_day[day] = kmm.collar_windows(act)
+        cw_all = self.per_day[day]
         if len(cw_all.aids) == 0:
-            rows.append(rec | {"accepted": False, "reason": "no collar windows", "n_candidates": 0})
-            continue
-        # collar windows from null_pad_s around the chain: the chain covers only part of
-        # them (the rest are NaN at the true alignment), and the wrong-time test slides
-        # the chain over all of them — real wrong times, not a few minutes of its own span
-        pad = S.collar.null_pad_s
-        cw = cw_all.subset((cw_all.w1 > r.t_start - pad) & (cw_all.w0 < r.t_end + pad))
+            return {"accepted": False, "reason": "no collar windows", "n_candidates": 0}, None
+        # collar windows from null_pad_s around the stretch: it covers only part of them
+        # (the rest are NaN at the true alignment), and the wrong-time test slides it over
+        # all of them — real wrong times, not a few minutes of its own span
+        cw = cw_all.subset((cw_all.w1 > t_start - self.pad) & (cw_all.w0 < t_end + self.pad))
         if len(cw.aids) == 0:
-            rows.append(rec | {"accepted": False, "reason": "no collar data in the chain's span",
-                               "n_candidates": 0})
-            continue
-        path = kmm.track_path(g.t.to_numpy(float), g.cx.to_numpy(float), g.cy.to_numpy(float),
-                              km.step_seconds, km.max_step_gap_s)
+            return {"accepted": False, "reason": "no collar data in the stretch's span",
+                    "n_candidates": 0}, None
+        order = np.argsort(t, kind="stable")
+        t, cx, cy = np.asarray(t, float)[order], np.asarray(cx, float)[order], np.asarray(cy, float)[order]
+        keep = np.r_[True, np.diff(t) > 0]
+        path = kmm.track_path(t[keep], cx[keep], cy[keep], km.step_seconds, km.max_step_gap_s)
         y = kmm._detrend(cw.value, cw.run, km.detrend)
         shifts = kmm.null_shifts(cw.span[1] - cw.span[0], km)
         stat, scores = kmm._score_track(path, cw, y, shifts, km)
-        rec.update({k: stat[k] for k in ("best_aid", "best_r", "second_aid", "second_r", "margin",
-                                         "p_value", "n_bins", "offset_s", "accepted", "reason")})
+        rec = {k: stat[k] for k in ("best_aid", "best_r", "second_aid", "second_r", "margin",
+                                    "p_value", "n_bins", "offset_s", "accepted", "reason")}
         rec["n_candidates"] = int(len(cw.aids))
-        if len(cows) and scores:
-            sc = pd.DataFrame(scores).sort_values("correlation", ascending=False).reset_index(drop=True)
-            hit = sc.index[sc.AnimalId == rec["label_cow"]]
-            rec["true_r"] = float(sc.correlation[hit[0]]) if len(hit) else np.nan
-            rec["true_rank"] = int(hit[0]) + 1 if len(hit) else np.nan
-        rows.append(rec)
+        sc = (pd.DataFrame(scores).sort_values("correlation", ascending=False).reset_index(drop=True)
+              if scores else None)
+        return rec, sc
+
+
+def _rank_of(sc: pd.DataFrame | None, cow) -> tuple[float, float]:
+    if sc is None or pd.isna(cow):
+        return np.nan, np.nan
+    hit = sc.index[sc.AnimalId == cow]
+    return (float(sc.correlation[hit[0]]), int(hit[0]) + 1) if len(hit) else (np.nan, np.nan)
+
+
+def _label_fields(labs: pd.DataFrame, sc) -> dict:
+    cows = labs.cow_id.value_counts()
+    rec = {"label_cow": int(cows.index[0]) if len(cows) else np.nan, "label_n": int(len(labs)),
+           "label_cows": int(len(cows))}
+    if len(cows):
+        rec["true_r"], rec["true_rank"] = _rank_of(sc, rec["label_cow"])
+    return rec
+
+
+def collar_matches(T, ch, X, L, scorer: CollarScorer | None, S) -> pd.DataFrame:
+    """Round 0: each long chain (≥ min_chain_s) against the collars. Chains holding
+    hand labels also record where the labelled cow ranked (true_r, true_rank): the
+    check of whether collars name cows at all."""
+    live = ch[~ch.noise & (ch.duration_s >= S.collar.min_chain_s)]
+    if scorer is None or live.empty:
+        return pd.DataFrame(columns=COLLAR_COLS)
+    Xc = X.assign(chain=T.chain.to_numpy()[X.track.to_numpy()])
+    Xc = Xc[Xc.chain.isin(live.index)]
+    lab = L[L.track.notna()].assign(chain=lambda d: T.chain.to_numpy()[d.track.astype(int)])
+    rows = []
+    for cid, g in Xc.groupby("chain"):
+        r = live.loc[cid]
+        rec = {"round": 0, "kind": "chain", "stretch": f"chain:{cid}", "chain": cid, "camera": r.camera,
+               "t_start": r.t_start, "t_end": r.t_end, "duration_s": r.duration_s,
+               "n_units": int(r.n_tracks)}
+        stat, sc = scorer.score(g.t.to_numpy(), g.cx.to_numpy(), g.cy.to_numpy(), r.t_start, r.t_end)
+        rows.append(rec | stat | _label_fields(lab[lab.chain == cid], sc))
     M = pd.DataFrame(rows).reindex(columns=COLLAR_COLS)
     M["accepted"] = M.accepted.fillna(False).astype(bool)
     M["label_agrees"] = np.where(M.label_cow.notna() & M.best_aid.notna(),
@@ -801,6 +849,120 @@ def collar_matches(T, ch, X, L, gl, S, collar: pd.DataFrame | None, switched) ->
         if cows and M.at[i, "best_aid"] not in cows:
             M.at[i, "status"] = "overruled_by_label"
     return M
+
+
+def build_stretches(A: dict, N, edges, S) -> list[dict]:
+    """After a spread: (a) each cow's named units on one camera, joined while the
+    gap between them is ≤ stretch_gap_s; (b) unnamed units joined along part 1's
+    links and the reconnect links (crowded links excluded), as long as no unit is
+    named. Only stretches ≥ min_chain_s are kept."""
+    c = S.collar
+    out = []
+    t0, t1, cam = N.t0.to_numpy(), N.t1.to_numpy(), N.camera.to_numpy()
+    named = pd.DataFrame([(n, a["cow_id"]) for n, a in A.items()], columns=["node", "cow"])
+    if len(named):
+        named["camera"], named["t0"], named["t1"] = cam[named.node], t0[named.node], t1[named.node]
+        for (cow, cm), g in named.sort_values("t0").groupby(["cow", "camera"]):
+            run, end = [], -np.inf
+            for r in g.itertuples():
+                if run and r.t0 - end > c.stretch_gap_s:
+                    out.append({"kind": "named", "cow": int(cow), "nodes": run})
+                    run = []
+                run.append(int(r.node))
+                end = max(end, r.t1) if run[:-1] else r.t1
+            if run:
+                out.append({"kind": "named", "cow": int(cow), "nodes": run})
+    # (b) unnamed components
+    e = edges[~edges.crowded & edges.kind.isin(["stitch_short", "stitch_still", "reconnect"])]
+    parent = {}
+
+    def find(x):
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x])
+            x = parent[x]
+        return x
+    for a_, b_ in zip(e.a_node.astype(int), e.b_node.astype(int)):
+        if a_ in A or b_ in A:
+            continue
+        ra, rb = find(a_), find(b_)
+        if ra != rb:
+            parent[ra] = rb
+    comp: dict[int, list[int]] = {}
+    for n in set(parent) | set(parent.values()):
+        comp.setdefault(find(n), []).append(n)
+    for nodes in comp.values():
+        out.append({"kind": "unnamed", "cow": None, "nodes": sorted(nodes, key=lambda n: t0[n])})
+    keep = []
+    chain = N.chain.to_numpy()
+    for st in out:
+        n = np.asarray(st["nodes"])
+        if st["kind"] == "unnamed" and len(set(chain[n])) == 1:
+            continue                       # one chain: scored already in round 0
+        st["t_start"], st["t_end"] = float(t0[n].min()), float(t1[n].max())
+        st["camera"] = cam[n[0]]
+        if st["t_end"] - st["t_start"] >= c.min_chain_s:
+            keep.append(st)
+    return keep
+
+
+def score_stretches(stretches, rnd, N, X, T, L, A, scorer, seen: dict) -> pd.DataFrame:
+    """Collar check of the stretches of one round. A named stretch is
+      confirmed      its cow is the collar's best match and the match is accepted
+      contradicted   another cow is the accepted match: its spread and appearance names
+                     are dropped; units holding a hand label of the cow keep it
+                     ('contradicted_label_kept' when there are such units)
+      unconfirmed    neither (kept: on 12 Jul labelled chains the true cow ranked first
+                     only 4 times in 14, so a missing confirmation says little)
+    an unnamed stretch is 'named' when its match is accepted, else not_accepted.
+    Stretches already scored in an earlier round (same units, same cow) are skipped."""
+    if scorer is None or not stretches:
+        return pd.DataFrame(columns=COLLAR_COLS + ["nodes"])
+    Xs = X.set_index("track").sort_index()
+    nt = N.track.to_numpy()
+    lab = L[L.track.notna()]
+    rows = []
+    for i, st in enumerate(stretches):
+        sig = (st["cow"], tuple(st["nodes"]))
+        if sig in seen:
+            continue
+        seen[sig] = rnd
+        parts = []
+        for n in st["nodes"]:
+            k = int(nt[n])
+            if k not in Xs.index:
+                continue
+            x = Xs.loc[[k]]
+            parts.append(x[(x.t >= N.t0.iat[n]) & (x.t <= N.t1.iat[n])])
+        if not parts:
+            continue
+        g = pd.concat(parts)
+        stat, sc = scorer.score(g.t.to_numpy(), g.cx.to_numpy(), g.cy.to_numpy(), st["t_start"], st["t_end"])
+        tracks = set(nt[st["nodes"]])
+        labs = lab[lab.track.astype(int).isin(tracks)]
+        rec = {"round": rnd, "kind": st["kind"], "stretch": f"r{rnd}:{i}", "chain": np.nan,
+               "camera": st["camera"], "t_start": st["t_start"], "t_end": st["t_end"],
+               "duration_s": st["t_end"] - st["t_start"], "n_units": len(st["nodes"]),
+               "named_cow": st["cow"] if st["cow"] is not None else np.nan, "nodes": list(st["nodes"])}
+        rec |= stat | _label_fields(labs, sc)
+        rec["named_r"], rec["named_rank"] = _rank_of(sc, rec["named_cow"])
+        acc = bool(stat.get("accepted"))
+        if st["kind"] == "named":
+            if acc and stat["best_aid"] == st["cow"]:
+                rec["status"] = "confirmed"
+            elif acc:
+                held = labs[(labs.status == "anchor") & (labs.cow_id == st["cow"])]
+                rec["status"] = "contradicted_label_kept" if len(held) else "contradicted"
+            else:
+                rec["status"] = "unconfirmed"
+        else:
+            rec["status"] = "named" if acc else "not_accepted"
+        rows.append(rec)
+    M = pd.DataFrame(rows)
+    if M.empty:
+        return pd.DataFrame(columns=COLLAR_COLS + ["nodes"])
+    M["accepted"] = M.accepted.fillna(False).astype(bool)
+    M["label_agrees"] = np.where(M.label_cow.notna() & M.best_aid.notna(), M.best_aid == M.label_cow, np.nan)
+    return M.reindex(columns=COLLAR_COLS + ["nodes"])
 
 
 def collar_threshold_grid(M: pd.DataFrame) -> list[dict]:
@@ -818,6 +980,83 @@ def collar_threshold_grid(M: pd.DataFrame) -> list[dict]:
                             "labelled_chains": int(len(m)), "accepted": int(len(acc)),
                             "correct": int((acc.best_aid == acc.label_cow).sum())})
     return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7b. Appearance anchors
+# ─────────────────────────────────────────────────────────────────────────────
+
+APPEARANCE_COLS = ["node", "track", "key", "camera", "t0", "t1", "n_cows", "best_cow", "best_cos",
+                   "second_cow", "second_cos", "margin", "ref_key", "ref_gap_s", "accepted",
+                   "label_cow", "label_status"]
+
+
+def appearance_matches(N, T, L, slots, switched, a) -> pd.DataFrame:
+    """Name a unit after the labelled track it looks most like: references are the
+    hand-label anchors (never held-out labels) on the same camera within window_s;
+    per cow, the score is the highest cosine over the pose slots (camera mode ×
+    posture × facing) both tracks have; accepted when the best cow beats the
+    runner-up by min_margin. A unit with only one cow nearby is never named: there
+    is no runner-up to beat, and a cow with no label nearby gets the name of the
+    one that has (12 Jul: 12% of unlabelled cows were named confidently anyway).
+    Switched tracks are left out on both sides (their slots mix two cows)."""
+    if len(slots.track) == 0:
+        return pd.DataFrame(columns=APPEARANCE_COLS)
+    good = slots.n_eff >= a.min_eff
+    st, sk, sv = slots.track[good], slots.key[good], slots.vec[good]
+    refs = L[(L.status == "anchor")].copy()
+    refs["track"] = refs.track.astype(int)
+    refs = refs[~switched[refs.track.to_numpy()]]
+    refs = refs.drop_duplicates("track")
+    if refs.empty:
+        return pd.DataFrame(columns=APPEARANCE_COLS)
+    ref_cow = dict(zip(refs.track, refs.cow_id))
+    label_tracks = set(L.loc[L.status == "anchor", "track"].astype(int))
+    q_nodes = N[(N.part == "whole") & ~N.track.isin(label_tracks)]
+    q_tracks = set(q_nodes.track)
+    is_ref = np.isin(st, refs.track.to_numpy())
+    is_q = np.isin(st, list(q_tracks))
+    ts, te, cam = T.t_start.to_numpy(), T.t_end.to_numpy(), T.camera.to_numpy()
+
+    best: dict[tuple[int, int], float] = {}            # (query track, ref track) → max cos over shared slots
+    for k in np.unique(sk[is_ref]):
+        qm, rm = is_q & (sk == k), is_ref & (sk == k)
+        if not qm.any():
+            continue
+        qt, rt = st[qm], st[rm]
+        C = sv[qm] @ sv[rm].T
+        # same camera, within window_s (gap between the two tracks' spans)
+        gap = np.maximum.reduce([np.zeros((len(qt), len(rt))), ts[rt][None, :] - te[qt][:, None],
+                                 ts[qt][:, None] - te[rt][None, :]])
+        ok = (cam[qt][:, None] == cam[rt][None, :]) & (gap <= a.window_s)
+        for i, j in zip(*np.nonzero(ok)):
+            kk = (int(qt[i]), int(rt[j]))
+            if C[i, j] > best.get(kk, -2.0):
+                best[kk] = float(C[i, j])
+    if not best:
+        return pd.DataFrame(columns=APPEARANCE_COLS)
+    B = pd.DataFrame([(q, r, c) for (q, r), c in best.items()], columns=["track", "ref", "cos"])
+    B["cow"] = B.ref.map(ref_cow)
+    B["ref_gap_s"] = np.maximum.reduce([np.zeros(len(B)), ts[B.ref] - te[B.track], ts[B.track] - te[B.ref]])
+    B = B.sort_values("cos", ascending=False).drop_duplicates(["track", "cow"])   # per cow: its best reference
+    rows = []
+    lab = L[L.track.notna()].assign(track=lambda d: d.track.astype(int)).drop_duplicates("track") \
+        .set_index("track")
+    node_of = dict(zip(q_nodes.track, q_nodes.index))
+    for tr, g in B.groupby("track", sort=False):
+        g = g.sort_values("cos", ascending=False)
+        b = g.iloc[0]
+        sec = g.iloc[1] if len(g) > 1 else None
+        margin = float(b.cos - sec.cos) if sec is not None else np.nan
+        n = node_of[tr]
+        rows.append({"node": n, "track": tr, "key": T.key.iat[tr], "camera": cam[tr],
+                     "t0": N.t0.iat[n], "t1": N.t1.iat[n], "n_cows": len(g), "best_cow": int(b.cow),
+                     "best_cos": float(b.cos), "second_cow": int(sec.cow) if sec is not None else np.nan,
+                     "second_cos": float(sec.cos) if sec is not None else np.nan, "margin": margin,
+                     "ref_key": T.key.iat[int(b.ref)], "ref_gap_s": float(b.ref_gap_s),
+                     "accepted": bool(sec is not None and margin >= a.min_margin),
+                     "label_cow": lab.cow_id.get(tr, np.nan), "label_status": lab.status.get(tr, None)})
+    return pd.DataFrame(rows).reindex(columns=APPEARANCE_COLS)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1001,7 +1240,7 @@ class CowPlaces:
         self.places.setdefault(cow, []).append(node)
 
 
-def propagate(N, edges, anchors, T, P, zones, gl, S, blocked: set) -> tuple:
+def propagate(N, edges, anchors, T, P, zones, gl, S, blocked: set, banned: set = frozenset()) -> tuple:
     """Best-first spread from every anchor at once: the most confident
     (cow, node) is placed first; each link multiplies the confidence by its
     weight (and by huddle.factor in a crowd). A spread stops below min_conf,
@@ -1009,7 +1248,7 @@ def propagate(N, edges, anchors, T, P, zones, gl, S, blocked: set) -> tuple:
     max_reach_s from its anchor, at a cow not in the group that day, and where
     the cow is already placed elsewhere at that time. A node reached by two
     cows within contest_margin is 'contested' (the caller blocks it and runs
-    again)."""
+    again). banned: (node, cow) pairs a collar check ruled out."""
     import heapq
     p, h = S.propagation, S.huddle
     adj: dict[int, list] = {}
@@ -1034,6 +1273,9 @@ def propagate(N, edges, anchors, T, P, zones, gl, S, blocked: set) -> tuple:
         nc, npr, _, node, cow, src, aid, hops, links, at0, at1, via, frm = heapq.heappop(heap)
         conf = -nc
         if node in blocked:
+            continue
+        if (node, cow) in banned:
+            conflicts.append((node, cow, conf, src, aid, "collar_contradicted"))
             continue
         if node in best:
             b = best[node]
@@ -1076,10 +1318,12 @@ def propagate(N, edges, anchors, T, P, zones, gl, S, blocked: set) -> tuple:
     return best, contested, conflicts, stops
 
 
-def anchor_table(L, M, N, T, ch, switched, in_node, out_node, S) -> pd.DataFrame:
+def anchor_table(L, M, N, T, ch, switched, in_node, out_node, S, AP=None, MS=None) -> pd.DataFrame:
     """Anchors as (node, cow, confidence): a hand label names the node holding
     the labelled frame (only that side of a switched track); a collar match
-    names every node of its chain except the halves of switched tracks."""
+    names every node of its chain except the halves of switched tracks; an
+    appearance match names its unit; a stretch the collars confirmed or named
+    (later rounds) names its units."""
     rows = []
     for r in L[L.status == "anchor"].itertuples():
         k = int(r.track)
@@ -1094,13 +1338,26 @@ def anchor_table(L, M, N, T, ch, switched, in_node, out_node, S) -> pd.DataFrame
                     continue
                 rows.append((int(in_node[k]), int(r.best_aid), S.collar.anchor_conf, float(r.best_r),
                              "collar", f"chain:{r.chain}", r.t_start, r.t_end))
+    if AP is not None and len(AP):
+        for r in AP[AP.accepted].itertuples():
+            rows.append((int(r.node), int(r.best_cow), S.appearance.anchor_conf, float(r.best_cos),
+                         "appearance", f"appearance:{r.ref_key}", r.t0, r.t1))
+    if MS is not None and len(MS):
+        for r in MS[MS.status.isin(["confirmed", "named"])].itertuples():
+            for n in r.nodes:
+                rows.append((int(n), int(r.best_aid), S.collar.anchor_conf, float(r.best_r),
+                             "collar", f"stretch:{r.stretch}", r.t_start, r.t_end))
     return pd.DataFrame(rows, columns=["node", "cow", "conf", "prio", "source", "anchor_id", "at0", "at1"])
 
 
-def holdout_check(L, N, A, T, switched, in_node, out_node) -> tuple[pd.DataFrame, dict]:
+def holdout_check(L, N, A, T, switched, in_node, out_node, by: str = "track") -> tuple[pd.DataFrame, dict]:
+    """Held-out labels against what the solve gave them. by = cow: the held-out
+    cows have no hand-label anchor at all, so a name on their tracks comes from
+    collars or is wrong: 'false_name_rate' = wrong / held-out tracks measures how
+    often a cow with no label nearby gets someone else's name."""
     H = L[(L.status == "held_out")].copy()
     if H.empty:
-        return H, {"n": 0}
+        return H, {"n": 0, "holdout_by": by}
     H["node"] = [node_at(int(r.track), r.t_label, T, switched, in_node, out_node)
                  for r in H.itertuples()]
     a = A.set_index("node")
@@ -1116,6 +1373,9 @@ def holdout_check(L, N, A, T, switched, in_node, out_node) -> tuple[pd.DataFrame
                 "precision": round(n_r / (n_r + n_w), 3) if n_r + n_w else None,
                 "coverage": round((n_r + n_w) / len(d), 3) if len(d) else None}
     out = summ(H)
+    out["holdout_by"] = by
+    out["held_out_cows"] = int(H.cow_id.nunique())
+    out["false_name_rate"] = round(out["wrong"] / out["n"], 3) if out["n"] else None
     out["by_source"] = {s: summ(d) for s, d in H[H.outcome != "none"].groupby("anchor_source")}
     bins = [-1, 0, 60, 300, 1800, np.inf]
     names = ["on_anchor_time", "≤1 min", "1–5 min", "5–30 min", ">30 min"]
@@ -1124,7 +1384,38 @@ def holdout_check(L, N, A, T, switched, in_node, out_node) -> tuple[pd.DataFrame
     return H, out
 
 
-def solve_part2(T, ch, C, X, P, emb, S, L, gl, collar, out: Path, timings: dict) -> dict:
+def _appearance_summary(AP: pd.DataFrame, a) -> dict:
+    """Appearance matches, and on held-out labelled units (never references) how
+    often the accepted name is right."""
+    if not a.enabled:
+        return {"enabled": False}
+    h = AP[AP.label_status == "held_out"]
+    ha = h[h.accepted]
+    return {"enabled": True, "units_compared": int(len(AP)), "accepted": int(AP.accepted.sum()),
+            "one_cow_nearby": int((AP.n_cows == 1).sum()),
+            "held_out_compared": int(len(h)), "held_out_best_right": int((h.best_cow == h.label_cow).sum()),
+            "held_out_accepted": int(len(ha)), "held_out_accepted_right": int((ha.best_cow == ha.label_cow).sum())}
+
+
+def _stretch_summary(MS: pd.DataFrame) -> dict:
+    if MS is None or MS.empty:
+        return {}
+    out = {"by_status": {k: int(v) for k, v in MS.status.value_counts().items()},
+           "duration_s": _q(MS.duration_s)}
+    one = MS[(MS.label_cows == 1) & MS.best_r.notna()]
+    if len(one):
+        out["labelled_one_cow"] = int(len(one))
+        out["labelled_best_is_label"] = int((one.best_aid == one.label_cow).sum())
+        acc = one[one.accepted]
+        out["labelled_accepted"] = int(len(acc))
+        out["labelled_accepted_right"] = int((acc.best_aid == acc.label_cow).sum())
+        nm = one[one.kind == "named"]
+        out["labelled_named_cow_right"] = int((nm.named_cow == nm.label_cow).sum())
+        out["labelled_named"] = int(len(nm))
+    return out
+
+
+def solve_part2(T, ch, C, X, P, emb, slots, S, L, gl, collar, out: Path, timings: dict) -> dict:
     t0 = time.time()
     switched = switch_flags(T, S.labels)
     N, in_node, out_node = build_nodes(T, switched)
@@ -1133,8 +1424,13 @@ def solve_part2(T, ch, C, X, P, emb, S, L, gl, collar, out: Path, timings: dict)
     timings["nodes_crowding_s"] = round(time.time() - t0, 1)
 
     t0 = time.time()
-    M = collar_matches(T, ch, X, L, gl, S, collar, switched) if S.collar.enabled else \
-        pd.DataFrame(columns=COLLAR_COLS)
+    AP = appearance_matches(N, T, L, slots, switched, S.appearance) if S.appearance.enabled else \
+        pd.DataFrame(columns=APPEARANCE_COLS)
+    timings["appearance_s"] = round(time.time() - t0, 1)
+
+    t0 = time.time()
+    scorer = CollarScorer(collar, gl, S) if (S.collar.enabled and collar is not None and len(collar)) else None
+    M = collar_matches(T, ch, X, L, scorer, S)
     timings["collar_s"] = round(time.time() - t0, 1)
 
     t0 = time.time()
@@ -1142,13 +1438,47 @@ def solve_part2(T, ch, C, X, P, emb, S, L, gl, collar, out: Path, timings: dict)
                        reconnect_edges(T, ch, emb, in_node, out_node, crowd, S),
                        cross_edges(T, X, switched, in_node, out_node, S)], ignore_index=True)
     edges = edges[(edges.a_node >= 0) & (edges.b_node >= 0)]
-    anchors = anchor_table(L, M, N, T, ch, switched, in_node, out_node, S)
-    best, contested, conflicts, stops = propagate(N, edges, anchors, T, P, zones, gl, S, set())
-    first_contested = set(contested)
-    if contested:
-        best, contested2, conflicts, stops = propagate(N, edges, anchors, T, P, zones, gl, S, contested)
-        contested |= contested2
+
+    def spread(anchors, banned):
+        best, contested, conflicts, stops = propagate(N, edges, anchors, T, P, zones, gl, S, set(), banned)
+        first = set(contested)
+        if contested:
+            best, contested2, conflicts, stops = propagate(N, edges, anchors, T, P, zones, gl, S,
+                                                          contested, banned)
+            contested |= contested2
+        return best, contested, first, conflicts, stops
+
+    # round 0: hand labels, appearance, collar matches of single chains
+    anchors = anchor_table(L, M, N, T, ch, switched, in_node, out_node, S, AP)
+    best, contested, first_contested, conflicts, stops = spread(anchors, frozenset())
     timings["propagation_s"] = round(time.time() - t0, 1)
+
+    # rounds 1..: the collars check each cow's named stretches and name unnamed ones
+    t0 = time.time()
+    MS_all, banned, seen, rounds = [], set(), {}, []
+    label_nodes = {int(n) for n in anchors.loc[anchors.source == "label", "node"]}
+    for rnd in range(1, int(S.collar.stretch_rounds) + 1 if scorer is not None else 1):
+        stretches = build_stretches(best, N, edges, S)
+        MS = score_stretches(stretches, rnd, N, X, T, L, best, scorer, seen)
+        info_r = {"round": rnd, "stretches": int(len(stretches)), "scored": int(len(MS))}
+        info_r |= {k: int(v) for k, v in MS.status.value_counts().items()} if len(MS) else {}
+        rounds.append(info_r)
+        if MS.empty:
+            break
+        MS_all.append(MS)
+        new_bans = {(int(n), int(r.named_cow))
+                    for r in MS[MS.status.isin(["contradicted", "contradicted_label_kept"])].itertuples()
+                    for n in r.nodes if int(n) not in label_nodes}
+        gained = MS.status.isin(["confirmed", "named"]).any()
+        if not gained and not (new_bans - banned):
+            break
+        banned |= new_bans
+        anchors = anchor_table(L, M, N, T, ch, switched, in_node, out_node, S, AP, pd.concat(MS_all))
+        best, contested, first_contested, conflicts, stops = spread(anchors, banned)
+        log(f"collar round {rnd}: {len(MS)} stretches scored — " + ", ".join(
+            f"{v} {k}" for k, v in MS.status.value_counts().items()))
+    MS_all = pd.concat(MS_all, ignore_index=True) if MS_all else pd.DataFrame(columns=COLLAR_COLS + ["nodes"])
+    timings["collar_rounds_s"] = round(time.time() - t0, 1)
 
     # ── tables ───────────────────────────────────────────────────────────────
     A = N.reset_index()
@@ -1168,11 +1498,15 @@ def solve_part2(T, ch, C, X, P, emb, S, L, gl, collar, out: Path, timings: dict)
            "links", "reach_s", "via", "from_key", "contested"]]
     A.to_parquet(out / "identity_assignments.parquet", index=False)
 
-    H, hold = holdout_check(L, N, A, T, switched, in_node, out_node)
+    H, hold = holdout_check(L, N, A, T, switched, in_node, out_node, S.labels.holdout_by)
     L.to_parquet(out / "labels.parquet", index=False)
     if len(H):
         H.to_parquet(out / "holdout_check.parquet", index=False)
-    M.to_parquet(out / "collar_matches.parquet", index=False)
+    Mall = pd.concat([M.assign(nodes=None), MS_all], ignore_index=True) if len(MS_all) else M
+    Mall.assign(nodes=Mall.get("nodes", pd.Series(dtype=object)).map(
+        lambda v: ",".join(T.key.to_numpy()[N.track.to_numpy()[list(v)]]) if isinstance(v, list) else None)) \
+        .rename(columns={"nodes": "unit_keys"}).to_parquet(out / "collar_matches.parquet", index=False)
+    AP.to_parquet(out / "appearance_matches.parquet", index=False)
     E = edges.assign(a_key=T.key.to_numpy()[edges.a_track.astype(int)],
                      b_key=T.key.to_numpy()[edges.b_track.astype(int)])
     E.to_parquet(out / "propagation_links.parquet", index=False)
@@ -1205,7 +1539,10 @@ def solve_part2(T, ch, C, X, P, emb, S, L, gl, collar, out: Path, timings: dict)
             "labelled_accepted_correct": int((lab_ok.accepted & (lab_ok.best_aid == lab_ok.label_cow)).sum())
                                          if len(lab_ok) else 0,
             "threshold_grid": collar_threshold_grid(M) if len(M) else [],
+            "stretch_rounds": rounds,
+            "stretches": _stretch_summary(MS_all),
         },
+        "appearance": _appearance_summary(AP, S.appearance),
         "links": {k: int(v) for k, v in edges.kind.value_counts().items()}
                  | {"crowded": int(edges.crowded.sum())},
         "anchors": {k: int(v) for k, v in anchors.source.value_counts().items()},
@@ -1256,14 +1593,16 @@ def _write_chains(ch: pd.DataFrame, path: Path) -> None:
 
 def run(sessions, settings_path: Path, out_root: Path, identities: dict | None = None) -> Path:
     """identities: None → part 1 only; else {"labels", "group_list", "collar_dir",
-    "no_collar"} — where to read the hand labels, group lists and collar data
-    (None = Drive)."""
+    "no_collar", "holdout_by"} — where to read the hand labels, group lists and
+    collar data (None = Drive), and an override of labels.holdout_by."""
     S, raw = load_settings(settings_path)
+    if identities and identities.get("holdout_by"):
+        S.labels.holdout_by = raw["labels"]["holdout_by"] = identities["holdout_by"]
     t_all = time.time()
     timings = {}
 
     t0 = time.time()
-    T, emb, X = load_inputs(sessions)
+    T, emb, X, slots = load_inputs(sessions)
     timings["load_s"] = round(time.time() - t0, 1)
     log(f"{len(sessions)} sessions, {len(T):,} raw tracks, {len(X):,} track-seconds")
 
@@ -1305,6 +1644,9 @@ def run(sessions, settings_path: Path, out_root: Path, identities: dict | None =
     out = Path(out_root).expanduser() / run_id
     out.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(settings_path, out / "identity.yaml")
+    if identities and identities.get("holdout_by"):
+        with open(out / "identity.yaml", "a", encoding="utf-8") as f:
+            f.write(f"\n# this run: --holdout-by {identities['holdout_by']}\n")
 
     T[["key", "session_id", "temp_id", "camera", "t_start", "t_end", "duration_s", "n_rows",
        "eff_frames", "chain", "chain_pos", "noise"]].to_parquet(out / "tracks.parquet", index=False)
@@ -1329,7 +1671,7 @@ def run(sessions, settings_path: Path, out_root: Path, identities: dict | None =
             else:
                 log(f"collar: {len(collar):,} rows, {collar.AnimalId.nunique()} animals")
         timings["identity_inputs_s"] = round(time.time() - t0, 1)
-        part2 = solve_part2(T, ch, C, X, P, emb, S, L, gl, collar, out, timings)
+        part2 = solve_part2(T, ch, C, X, P, emb, slots, S, L, gl, collar, out, timings)
     _write_chains(ch, out / "chains.parquet")
     Ck = C.assign(key_a=T.key.to_numpy()[C.a.to_numpy()], key_b=T.key.to_numpy()[C.b.to_numpy()])
     Ck.to_parquet(out / "stitch_candidates.parquet", index=False)
@@ -1408,9 +1750,20 @@ def run(sessions, settings_path: Path, out_root: Path, identities: dict | None =
             log(f"collar: {cl['chains_scored']} chains scored, {cl['accepted']} accepted; on chains with "
                 f"one labelled cow: best = label {cl['labelled_best_is_label']}/{cl['labelled_chains_one_cow']}, "
                 f"accepted {cl['labelled_accepted']} of which right {cl['labelled_accepted_correct']}")
+        ap_ = part2["appearance"]
+        if ap_.get("enabled"):
+            log(f"appearance: {ap_['accepted']} of {ap_['units_compared']} units named; on held-out labels "
+                f"{ap_['held_out_accepted_right']}/{ap_['held_out_accepted']} accepted right")
+        st_ = cl.get("stretches") or {}
+        if st_:
+            log("collar stretches: " + ", ".join(f"{v} {k}" for k, v in st_["by_status"].items())
+                + (f"; labelled: named cow right {st_.get('labelled_named_cow_right')}/{st_.get('labelled_named')},"
+                   f" accepted right {st_.get('labelled_accepted_right')}/{st_.get('labelled_accepted')}"
+                   if st_.get("labelled_one_cow") else ""))
         if hc.get("n"):
-            log(f"held-out labels: {hc['n']} — right {hc['right']}, wrong {hc['wrong']}, none {hc['none']} "
-                f"(precision {hc['precision']}, coverage {hc['coverage']})")
+            log(f"held-out labels (by {hc['holdout_by']}): {hc['n']} — right {hc['right']}, wrong {hc['wrong']}, "
+                f"none {hc['none']} (precision {hc['precision']}, coverage {hc['coverage']}"
+                + (f", false-name rate {hc['false_name_rate']}" if hc['holdout_by'] == 'cow' else "") + ")")
     log(f"run folder: {out}  ({info['timings']['total_s']} s)")
     return out
 
@@ -1447,6 +1800,8 @@ def main() -> int:
                     help="collar CSVs (behavior_data_*.csv / kinetic_data_*.csv) from a local folder "
                          "(default: Drive, via drive_manager's day cache)")
     ap.add_argument("--no-collar", action="store_true", help="skip collar matching")
+    ap.add_argument("--holdout-by", choices=["track", "cow"], default=None,
+                    help="held-out labels by track or by whole cow (overrides labels.holdout_by)")
     args = ap.parse_args()
     config.init(args.params)
     root = Path(args.summaries).expanduser()
@@ -1458,7 +1813,8 @@ def main() -> int:
             + " — run with --sync, or summarize_session.py first")
         return 1
     ident = None if args.stitch_only else {"labels": args.labels, "group_list": args.group_list,
-                                           "collar_dir": args.collar_dir, "no_collar": args.no_collar}
+                                           "collar_dir": args.collar_dir, "no_collar": args.no_collar,
+                                           "holdout_by": args.holdout_by}
     out = run(sessions, Path(args.settings), Path(args.out), ident)
     if args.upload:
         upload_run(out)

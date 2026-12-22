@@ -5,7 +5,9 @@ playable local copy of one of them plus its per-session outputs.
 
 Used by display_tracks.py when it is started without --video:
 
-    1. read <staging>/state.json (batch_runner's record, read only)
+    1. read <staging>/state.json (batch_runner's record, read only), plus the
+       shared queue's done markers on Drive (batch_queue/done/), so videos
+       tracked by another machine are listed too ("other machine")
     2. list the dates that have tracked videos → pick one
     3. list that date's tracked videos → pick one
     4. session outputs: outputs/<sid>/tracks.db + kps_part*.parquet, pulled
@@ -15,8 +17,9 @@ Used by display_tracks.py when it is started without --video:
          a. already in <cache>/videos/
          b. anywhere under ~/thesis_workspace (same name and size; the batch
             staging folder and output folders are skipped)
-         c. its date folder on Drive (batch_runner --drive-videos), or any loose
-            copy under the batch's drive folder → downloaded
+         c. its date folder on Drive (batch_runner --drive-videos, also tried by
+            name for videos known only from a done marker), or any loose copy
+            under the batch's drive folder → downloaded
          d. its zip: batch_runner's own copy if it is complete on disk (read
             only), else the zip is downloaded to <cache>/zips/; only this video
             is extracted, to <cache>/videos/, and a zip downloaded here is
@@ -47,6 +50,8 @@ WORKSPACE = Path("~/thesis_workspace").expanduser()
 DEFAULT_STAGING = WORKSPACE / "batch"
 DEFAULT_CACHE = WORKSPACE / "display_cache"
 DEFAULT_DRIVE_FOLDER = "raw_data"          # batch_runner --drive-folder default
+DRIVE_VIDEOS_FOLDER = "raw_data/videos"    # batch_runner --drive-videos default: <folder>/<YYYY-MM-DD>/
+BOARD_DONE = "batch_queue/done"            # batch_runner's shared queue: <session_id>__<machine>.json
 SHOWABLE = ("done", "upload_pending")      # tracked; outputs on Drive / still local
 SESSION_PATTERNS = ("tracks.db", "run_info.json")
 _SKIP_DIRS = {".git", "__pycache__", "crops", "qa_masks", "outputs", ".buffer",
@@ -63,9 +68,11 @@ def log(msg: str) -> None:
 # batch state (read only)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def load_state(staging: Path) -> dict:
+def load_state(staging: Path, required: bool = True) -> dict:
     p = Path(staging).expanduser() / "state.json"
     if not p.exists():
+        if not required:
+            return {}
         raise SystemExit(f"No batch record at {p} — run batch_runner.py first, "
                          f"or pass --video / --staging")
     for _ in range(3):                      # the runner replaces it atomically; retry a torn read anyway
@@ -76,20 +83,73 @@ def load_state(staging: Path) -> dict:
     raise SystemExit(f"Could not read {p}")
 
 
-def tracked_videos(state: dict) -> list[dict]:
-    """One entry per video batch_runner has finished tracking."""
-    out = []
+def _entry(name: str, v: dict) -> dict:
+    m = _DATE_RE.search(Path(name).stem)
+    date = f"{m[1]}-{m[2]}-{m[3]}" if m else "unknown date"
+    start = f"{m[4]}:{m[5]}" if m else "?"
+    e = _END_RE.search(Path(name).stem)
+    end = f"{e[1]}:{e[2]}" if e else "?"
+    return dict(name=name, date=date, time=f"{start}–{end}", v=v,
+                sort=(m.group(0) if m else "", name))
+
+
+def tracked_videos(state: dict, markers: dict[str, dict] | None = None) -> list[dict]:
+    """One entry per video batch_runner has finished tracking: this machine's
+    state.json first, then videos known only from done markers on Drive
+    (markers = {session_id: marker}, as read by drive_done_markers)."""
+    out, seen_sid, seen_name = [], set(), set()
     for name, v in state.get("videos", {}).items():
         if v.get("status") not in SHOWABLE or not v.get("session_id"):
             continue
-        m = _DATE_RE.search(Path(name).stem)
-        date = f"{m[1]}-{m[2]}-{m[3]}" if m else "unknown date"
-        start = f"{m[4]}:{m[5]}" if m else "?"
-        e = _END_RE.search(Path(name).stem)
-        end = f"{e[1]}:{e[2]}" if e else "?"
-        out.append(dict(name=name, date=date, time=f"{start}–{end}", v=v,
-                        sort=(m.group(0) if m else "", name)))
+        out.append(_entry(name, v))
+        seen_sid.add(v["session_id"])
+        seen_name.add(name)
+    for sid, mk in sorted((markers or {}).items()):
+        name = mk.get("video")
+        if sid in seen_sid or not name or name in seen_name:
+            continue
+        out.append(_entry(name, {"status": "done", "session_id": sid,
+                                 "machine": mk.get("machine"), "remote": True}))
+        seen_sid.add(sid)
+        seen_name.add(name)
     return sorted(out, key=lambda x: x["sort"])
+
+
+def drive_done_markers(cache: Path) -> dict[str, dict] | None:
+    """{session_id: {machine, video, finished}} from the shared queue's done
+    markers on Drive (DRIVE_ROOT/batch_queue/done/<session_id>__<machine>.json),
+    or None if Drive can't be reached. The markers are copied into
+    <cache>/done_markers/ with one rclone call (only new ones are fetched);
+    several machines may have a marker for one video: any will do."""
+    local = Path(cache).expanduser() / "done_markers"
+    local.mkdir(parents=True, exist_ok=True)
+    try:
+        r = subprocess.run(["rclone", "copy", "--include", "*.json",
+                            f"{dmod.DRIVE_ROOT}/{BOARD_DONE}/", str(local)],
+                           capture_output=True, text=True, timeout=300)
+    except Exception as e:
+        log(f"could not read the shared queue on Drive: {e}")
+        return None
+    if r.returncode != 0 and "not found" not in (r.stderr or "").lower():
+        log(f"could not read the shared queue on Drive: {(r.stderr or '').strip()[-300:]}")
+        return None
+    return read_done_markers(local)
+
+
+def read_done_markers(folder: Path) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for f in sorted(Path(folder).glob("*.json")):
+        sid, sep, machine = f.stem.rpartition("__")
+        if not sep or not sid:
+            continue
+        try:
+            mk = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(mk, dict) and mk.get("video"):
+            mk.setdefault("machine", machine)
+            out.setdefault(sid, mk)
+    return out
 
 
 def _choose(prompt: str, labels: list[str]) -> int:
@@ -109,8 +169,17 @@ def _choose(prompt: str, labels: list[str]) -> int:
 
 def pick_video(staging: Path, cache: Path) -> tuple[dict, dict]:
     """Interactive date → video picker. Returns (entry, state)."""
-    state = load_state(staging)
-    vids = tracked_videos(state)
+    state = load_state(staging, required=False)
+    if not state:
+        log(f"No batch record on this machine ({Path(staging).expanduser() / 'state.json'}) "
+            f"— listing only videos from the shared queue on Drive")
+    markers = drive_done_markers(cache)
+    if markers is None:
+        log("WARNING: Drive not reachable — listing only videos tracked on this machine")
+        if not state:
+            raise SystemExit("Nothing to list: no batch record here and Drive not reachable "
+                             "(pass --video)")
+    vids = tracked_videos(state, markers)
     if not vids:
         raise SystemExit("batch_runner hasn't finished tracking any video yet "
                          f"({Path(staging).expanduser() / 'state.json'})")
@@ -118,8 +187,10 @@ def pick_video(staging: Path, cache: Path) -> tuple[dict, dict]:
     for e in vids:
         by_date[e["date"]].append(e)
     dates = sorted(by_date)
-    total = sum(1 for v in state.get("videos", {}).values())
-    print(f"\nTracked videos: {len(vids)} of {total} in the batch record\n")
+    total = len(state.get("videos", {}))
+    other = sum(1 for e in vids if e["v"].get("remote"))
+    print(f"\nTracked videos: {len(vids)} ({len(vids) - other} on this machine, of {total} "
+          f"in its batch record; {other} by another machine)\n")
     i = _choose("Date", [f"{d}   ({len(by_date[d])} video(s))" for d in dates])
     day = by_date[dates[i]]
     print(f"\n{dates[i]}:")
@@ -128,8 +199,12 @@ def pick_video(staging: Path, cache: Path) -> tuple[dict, dict]:
         v = e["v"]
         local = "✓ local" if (cache / "videos" / e["name"]).exists() else ""
         pend = "  (outputs not on Drive yet)" if v["status"] == "upload_pending" else ""
-        labels.append(f"{e['time']}  {e['name']}  {fmt_gb(v.get('size'))}  "
-                      f"{v.get('frames') or '?'} frames  {local}{pend}")
+        if v.get("remote"):
+            labels.append(f"{e['time']} (other machine: {v.get('machine') or '?'})  "
+                          f"{e['name']}  {local}")
+        else:
+            labels.append(f"{e['time']}  {e['name']}  {fmt_gb(v.get('size'))}  "
+                          f"{v.get('frames') or '?'} frames  {local}{pend}")
     j = _choose("Video", labels)
     return day[j], state
 
@@ -302,6 +377,8 @@ def ensure_video(entry: dict, state: dict, staging: Path, cache: Path,
     vdir = Path(cache) / "videos"
     dest = vdir / name
 
+    if v.get("remote"):                     # known only from a done marker on Drive
+        return _ensure_remote_video(entry, cache, drive_folder, min_free_gb)
     # a. cache
     if dest.exists() and (not size or dest.stat().st_size == size):
         log(f"Video already local: {dest}")
@@ -373,3 +450,43 @@ def ensure_video(entry: dict, state: dict, staging: Path, cache: Path,
         zp.with_name(zp.name + ".part").unlink(missing_ok=True)
     log(f"Video saved: {dest}  (zip deleted)")
     return dest
+
+
+def _ensure_remote_video(entry: dict, cache: Path, drive_folder: str,
+                         min_free_gb: float) -> Path:
+    """A video tracked by another machine: this machine's state.json has no
+    size or source for it. Try the cache, anything under ~/thesis_workspace
+    (by name), then its date folder on Drive (raw_data/videos/<date>/, where
+    batch_runner --drive-videos reads it), then a loose copy anywhere under
+    drive_folder."""
+    name, date = entry["name"], entry["date"]
+    vdir = Path(cache) / "videos"
+    dest = vdir / name
+    if dest.exists() and dest.stat().st_size > 0:
+        log(f"Video already local: {dest}")
+        return dest
+    found = _find_local(name, None, skip={Path(cache).resolve(), DEFAULT_STAGING.resolve()})
+    if found:
+        log(f"Video found locally: {found}")
+        return found
+    rel = size = None
+    if date != "unknown date":
+        listing = _rclone_lsf(f"{dmod.DRIVE_ROOT}/{DRIVE_VIDEOS_FOLDER}/{date}/", recursive=False)
+        if listing and name in listing:
+            rel, size = f"{DRIVE_VIDEOS_FOLDER}/{date}/{name}", listing[name]
+    if rel is None:
+        log(f"{name} is not in {DRIVE_VIDEOS_FOLDER}/{date}/ on Drive — "
+            f"looking under {drive_folder}/ ...")
+        listing = _rclone_lsf(f"{dmod.DRIVE_ROOT}/{drive_folder.strip('/')}/", recursive=True) or {}
+        hit = next((r for r in sorted(listing) if Path(r).name == name), None)
+        if hit:
+            rel, size = f"{drive_folder.strip('/')}/{hit}", listing[hit]
+    if rel is None:
+        raise SystemExit(f"{name} was tracked by {entry['v'].get('machine') or 'another machine'}, "
+                         f"but no copy was found here or on Drive. Get the video and run:\n"
+                         f"  python3 display_tracks.py --video \"<path to {name}>\"")
+    if not _disk_ok([vdir.parent], size, min_free_gb, name):
+        raise SystemExit(1)
+    if _download(rel, dest, size):
+        return dest
+    raise SystemExit(f"Could not download {rel}")
