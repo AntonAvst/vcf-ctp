@@ -783,7 +783,10 @@ button.active { background:#a6e3a1; color:#1e1e2e; }
   <button id="t_mask"      class="active" onclick="toggleFeature('mask')">🎭 Mask</button>
   <button id="t_zones"     class="active" onclick="toggleFeature('zones')">🚧 Zones</button>
   <button id="qbtn" onclick="doQuit()">⏹ Quit</button>
-  <span id="clock"></span>
+  <span id="gotoTime" title="clock time (HH:MM, HH:MM:SS or YYYY-MM-DD HH:MM:SS) or time into the video (+MM:SS, +H:MM:SS)">Go to time
+    <input id="goTime" placeholder="HH:MM:SS" autocomplete="off" style="width:110px;background:#313244;color:#cdd6f4;border:1px solid #45475a;border-radius:4px;padding:3px 6px">
+    <button onclick="goTime()">Go</button></span>
+  <span id="clock" title="click to copy this time into Go to time" style="cursor:pointer" onclick="const c=this.textContent.replace('▶','').trim(); if(c) document.getElementById('goTime').value=c.slice(11);"></span>
   <span id="status"></span>
 </div>
 <script>
@@ -893,6 +896,16 @@ function goTrack(){
   });
 }
 document.getElementById('goTid').addEventListener('keydown', e=>{ if (e.key === 'Enter') goTrack(); });
+function goTime(){
+  const v = document.getElementById('goTime').value.trim(), st = document.getElementById('status');
+  if (!v) return;
+  post('/api/seek_time', {time: v}).then(res=>{
+    st.textContent = res.ok ? `jumped to ${res.at} (paused)` : '⚠ ' + res.why;
+    st.style.color = res.ok ? '' : '#f38ba8';
+    setTimeout(()=>{ if (st.textContent !== '[stopped]') st.textContent = ''; }, 6000);
+  });
+}
+document.getElementById('goTime').addEventListener('keydown', e=>{ if (e.key === 'Enter') goTime(); });
 function refreshLabels(){
   fetch('/api/labels').then(r=>r.json()).then(d=>{
     if (!d.available) return;
@@ -1144,6 +1157,78 @@ def api_seek():
     STATE.request_seek(info["first_frame"], int(tid))
     return jsonify({"ok": True, "track": info})
 
+def _parse_hms(txt, two_parts="hm"):
+    """'H:MM:SS', two parts ('H:MM' if two_parts='hm', else 'M:SS') or 'SS'
+    → seconds (None if not a time)."""
+    parts = txt.split(":")
+    if not 1 <= len(parts) <= 3:
+        return None
+    try:
+        nums = [float(x) for x in parts]
+    except ValueError:
+        return None
+    if any(n < 0 for n in nums) or any(n >= 60 for n in nums[1:]):
+        return None
+    if len(parts) == 2 and two_parts == "hm":   # H:MM
+        nums = nums + [0]
+    while len(nums) < 3:
+        nums.insert(0, 0)
+    return nums[0] * 3600 + nums[1] * 60 + nums[2]
+
+
+def _time_to_frame(txt):
+    """Typed time → (frame_index, None) or (None, why).
+    '+1:20:00' / '+90:00' = time into the video; '22:15' / '22:15:30' = clock time
+    (the first such moment after the video starts, so a session past midnight works);
+    '2026-07-12 22:15:30' = full date and time."""
+    from datetime import datetime as _dt
+    txt = txt.strip().replace("T", " ")
+    with _shown_lock:
+        fps, n_total = _shown["fps"] or 25.0, _shown.get("n_total")
+    if txt.startswith("+"):
+        sec = _parse_hms(txt[1:].strip(), two_parts="ms")
+        if sec is None:
+            return None, "use +MM:SS or +H:MM:SS for time into the video"
+    else:
+        if SESSION_START is None:
+            return None, "this video has no start time — type the time into the video as +H:MM:SS"
+        when = None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                when = _dt.strptime(txt, fmt); break
+            except ValueError:
+                pass
+        if when is None:
+            clock = _parse_hms(txt)
+            if clock is None or ":" not in txt or clock >= 24 * 3600:
+                return None, "type HH:MM, HH:MM:SS, YYYY-MM-DD HH:MM:SS or +H:MM:SS"
+            day0 = SESSION_START.replace(hour=0, minute=0, second=0, microsecond=0)
+            when = day0 + timedelta(seconds=clock)
+            if when < SESSION_START:
+                when += timedelta(days=1)       # e.g. 01:30 in a video that starts at 21:28
+        sec = (when - SESSION_START).total_seconds()
+        if sec < 0:
+            return None, f"before the video starts ({SESSION_START:%Y-%m-%d %H:%M:%S})"
+    fi = int(round(sec * fps))
+    if n_total and fi >= n_total:
+        end = (SESSION_START + timedelta(seconds=n_total / fps)).strftime("%Y-%m-%d %H:%M:%S") \
+            if SESSION_START else "+" + _fmt_dur(n_total / fps)
+        return None, f"after the video ends ({end})"
+    return fi, None
+
+
+@app.route("/api/seek_time", methods=["POST"])
+def api_seek_time():
+    fi, why = _time_to_frame(str(request.json.get("time", "")))
+    if fi is None:
+        return jsonify({"ok": False, "why": why})
+    STATE.request_seek(fi, None)
+    with _shown_lock:
+        fps = _shown["fps"] or 25.0
+    at = (SESSION_START + timedelta(seconds=fi / fps)).strftime("%Y-%m-%d %H:%M:%S") \
+        if SESSION_START else f"+{_fmt_dur(fi / fps)}"
+    return jsonify({"ok": True, "frame_index": fi, "at": at})
+
 @app.route("/api/animals")
 def api_animals():
     return jsonify(SENSOR_AIDS)
@@ -1244,7 +1329,8 @@ def _video_loop(args, assignment, scores_df, session_start_dt, vision_index=None
             log("Zones: could not determine this session's camera_id — zones toggle will be a no-op")
 
     with _shown_lock:
-        _shown.update(W=W, H=H, fps=fps)
+        _shown.update(W=W, H=H, fps=fps,
+                      n_total=int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or None)
     kps_pre = load_kps_index(args.session_id, kps_pq) if args.draw_pose else None
 
     def open_stream(start):
@@ -1303,14 +1389,16 @@ def _video_loop(args, assignment, scores_df, session_start_dt, vision_index=None
     while True:
         if STATE.quit: break
 
-        # ── jump requested from the browser (labeling list) ──────────────────
+        # ── jump requested from the browser (track list, Go to track, Go to time) ──────────────────
         seek = STATE.take_seek()
         if seek is not None:
             target = max(0, seek[0])
             cap.set(cv2.CAP_PROP_POS_FRAMES, target)
             frame_idx = target
             det_cache.clear()
-            row_stream = open_stream(target)
+            # start a few seconds back: tracks are saved only every few frames,
+            # so the latest sample at or before the target is drawn on the first frame
+            row_stream = open_stream(max(0, target - int(fps * 5)))
             stream_done = False
             try:
                 next_fi, next_fdt, next_rows = next(row_stream)

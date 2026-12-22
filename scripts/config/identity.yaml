@@ -46,3 +46,61 @@ constraints:
   min_zone_share: 0.5                # cross-camera: overlapping chains may be the same cow only if both
                                      #   spend this share of the overlap in their shared zone
   transit_s: {}                      # minimum walking time between cameras, e.g. {"רפת 26|רפת 33": 120}
+
+# ── Part 2: identities ────────────────────────────────────────────────────────
+
+labels:
+  # Hand labels from display_tracks.py (identity/labels/<session_id>.csv on Drive).
+  anchor_conf: 1.0
+  holdout_share: 0.2        # this share of labels is never an anchor: the test set (Thu 24)
+  holdout_by: track         # track: a random 20% of labelled tracks · cow: all labels of 20% of cows
+  holdout_seed: "thesis-2026"   # the draw is a hash of (seed, track or cow), so it stays the same
+                            #   for old labels when new ones are added
+  # A labelled track that looks like two cows (summarize_session's split statistics,
+  # same thresholds as params.yaml appearance_quality.id_switch) is cut at the switch
+  # point: the label names only the side holding the labelled frame. Any other track
+  # cut this way is two separate units for propagation too. 12 Jul: 101 of 20,716 tracks.
+  switch_min_eff: 20.0      # effective frames needed for the check
+  switch_min_gap: 0.15      # within-group − between-group cosine
+  switch_min_frac: 0.25     # each side holds at least this share of the frames
+  switch_max_interleave: 0.10   # at most this share of frames on the wrong side of the switch point
+
+collar:
+  # Collar anchors: a long chain's movement against the collar activity of every
+  # cow in the group that day (kinetic_match.py scoring; signal, offsets, windows
+  # and the permutation test from params.yaml kinetic_match). Acceptance:
+  enabled: true
+  min_chain_s: 1800         # chains shorter than this have too few collar windows (behaviour ~90 s)
+  null_pad_s: 14400         # the wrong-time test slides the chain over collar data this far around
+                            #   it (sliding within the chain's own 30–60 min gave p far too small:
+                            #   6 false matches at p = 0.005 in a synthetic test)
+  anchor_conf: 0.9          # a hand label (1.0) beats a collar match where they disagree
+  corr_threshold: 0.35      # PROVISIONAL (17 Jun calibration): r of the best cow
+  min_margin: 0.10          # PROVISIONAL: best r − runner-up r
+  max_p: 0.01               # permutation p of the best r (wrong-time test)
+
+huddle:
+  # Crowds: where the tracker swaps cows most. A box is crowded in a second when
+  # ≥ min_neighbours other boxes have their centres within near_dist box sizes.
+  near_dist: 1.0
+  min_neighbours: 2
+  edge_window_s: 30         # a link is 'crowded' when the end of one track or the start of the
+  min_share: 0.5            #   next is crowded for at least this share of these seconds
+  factor: 0.5               # a crowded link's weight is multiplied by this: with min_conf 0.5 it ends
+                            #   the spread (12 Jul labelled links: wrong 5 of 11 in crowds, 2 of 16 outside)
+
+propagation:
+  # Each known cow spreads from its anchor along links; confidence = anchor
+  # confidence × the weights of the links followed.
+  stitch_weight_short: 0.97     # part 1's links within a chain
+  stitch_weight_still: 0.93
+  reconnect_max_gap_s: 600      # a chain ending and a later one starting on the same camera:
+  reconnect_min_cos: 0.85       #   reachable at walking speed, alike, and each other's best by
+  reconnect_margin: 0.03        #   this margin over every other reachable candidate
+  reconnect_weight: 0.75
+  cross_min_s: 30               # two cameras: seconds with exactly one track in the shared zone on each
+  cross_weight: 0.75
+  max_hops: 3                   # links between chains (reconnect, cross-camera) from the anchor
+  max_reach_s: 1800             # time from the anchor (its chain's span, for a collar anchor)
+  min_conf: 0.5                 # stop below this
+  contest_margin: 0.05          # two cows reaching one track within this: leave it unnamed
