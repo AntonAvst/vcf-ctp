@@ -140,3 +140,25 @@ propagation:
   max_reach_s: 1800             # time from the anchor (its chain's span, for a collar anchor)
   min_conf: 0.5                 # stop below this
   contest_margin: 0.05          # two cows reaching one track within this: leave it unnamed
+timeline:
+  # build_cow_timeline.py: one row per group cow per window, on every day with collar
+  # data (or video), sensor columns from the collars and vision columns from the cow's
+  # named tracks in a solve run. Read only by build_cow_timeline.py, not by the solve.
+  window_min: 5                 # window length. 22 Dec run of 12 Jul: named stretches last a
+                                #   median 4.5 min; with video, 71% of 5-min windows are at least
+                                #   half filled, against 52% of 15-min ones
+  sensor_features: [behavior, kinetic]            # names in build_cow_timeline.py's registry
+  vision_features: [seen, posture, movement, identity]
+  collar_offset_s: 0            # collar clock minus camera clock (not measured yet)
+  kinetic_max_gap_s: 2700       # counter readings further apart than this leave the time between
+                                #   them empty (no carrying values over sensor drop-outs)
+  posture_min_run_s: 60         # lying / standing runs shorter than this are ignored when
+                                #   counting lie-downs and stand-ups. 12 Jul (22 Dec run): 10 s gives
+                                #   2.8 lie-downs per hour seen (posture flicker), 60 s gives 0.56,
+                                #   about the 10–14 lying bouts a cow has per day
+  posture_max_gap_s: 60         # ...and a change across a longer unseen gap is not counted
+  move_max_gap_s: 2             # movement: steps between seconds at most this far apart
+  min_vis_share: 0.2            # vision_ok: the cow seen for this share of the window
+  min_kin_cover: 0.5            # sensor_ok: kinetic counts cover this share of the window...
+  min_beh_samples: 1            #   ...or at least this many behaviour samples
+  reid_min_conf: 0.85           # reid_ok: vision_ok and seconds-weighted identity confidence ≥ this

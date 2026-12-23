@@ -7,17 +7,23 @@ on it.
 For every pair of cameras with a shared zone (params.yaml camera_topology) and
 every pair of their sessions that overlap in time:
 
+  0. Overlap: seconds in which the SAME labelled cow is visible on both
+     cameras, anywhere in the picture, by clock offset (−15 … +15 min). The
+     peak gives the clock offset; where those points fall shows the area the
+     cameras really share, and how much of it the shared zones cover.
   1. Seen together: seconds in which a labelled track is inside the zone on
      each camera (box centre, as the solve uses). How often the two are the
      same cow, by seconds together; with the solve's current rule (≥ 30 s in
-     which each camera has exactly one track in the zone); and a scan of the
-     camera clock offset (−120 … +120 s), since the clocks are not synced.
+     which each camera has exactly one track in the zone); at offset 0 and at
+     the offset found in step 0.
   2. Position map: the zones overlap on the ground, so a cow's spot on one
      camera should map to her spot on the other. A homography (bottom-middle of
-     the box, RANSAC) is fitted on same-cow seconds of half the labelled cows
-     and tested on the other half: each test track's spot is mapped to the
-     other camera and the nearest track there, voted over the seconds, is
-     compared with the label.
+     the box, RANSAC) is fitted on the seconds in which one labelled cow is on
+     both cameras. Clock offset (−10 … +10 min) = where a map fitted on the other
+     cows places each cow's moving seconds best (still cows fit any offset). Then, leaving one cow out at a time,
+     each of her tracks inside the zone is mapped to the other camera and the
+     nearest track there (within one box size), voted over the seconds, is
+     compared with the label, both ways; 'clear' = ≥ 2× the runner-up.
   3. Handover: a labelled track ends inside the zone on one camera and a track
      starts inside the zone on the other within −30 … +120 s.
 
@@ -41,7 +47,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import config                                        # noqa: E402
 import solve_identities as si                        # noqa: E402
 
-OFFSETS = list(range(-120, 121, 5))
+OFFSETS = list(range(-900, 901, 10))   # camera clocks are not synced
 MIN_TOGETHER_S = 30     # seconds together for a pair to count
 VOTE_MIN_S = 10         # seconds a mapped track must win to be named
 MAP_RADIUS_PX = 80      # mapped spot must be this close to a track on the other camera
@@ -94,17 +100,61 @@ def together(A, B, off, lab, sa, sb):
     return g, lb, na, nb
 
 
-def test_seen_together(A, B, lab, sa, sb):
+def labelled(X, lab, sid):
+    c = [lab.get((sid, x)) for x in X.temp_id]
+    X = X.assign(cow=c)
+    return X[X.cow.notna()].drop_duplicates(["temp_id", "t"])
+
+
+def test_overlap(Xa, Xb, lab, sa, sb, poly_a, poly_b):
+    """Same labelled cow visible on both cameras at once, anywhere → clock offset and
+    the shared area. Returns (best offset, same-cow rows at that offset)."""
+    La, Lb = labelled(Xa, lab, sa), labelled(Xb, lab, sb)
+    common = set(La.cow) & set(Lb.cow)
+    say(f"  overlap: {La.temp_id.nunique()} / {Lb.temp_id.nunique()} labelled tracks, {len(common)} cows labelled on both cameras")
+    if not common:
+        return 0, pd.DataFrame()
+    La, Lb = La[La.cow.isin(common)], Lb[Lb.cow.isin(common)]
     scan = []
     for off in OFFSETS:
-        g, *_ = together(A, B, off, lab, sa, sb)
-        scan.append((off, (g.n_s * g.same).sum() / max(g.n_s.sum(), 1), int(g.n_s.sum())))
-    S = pd.DataFrame(scan, columns=["off", "same_share", "lab_s"])
-    best = int(S.loc[S.same_share.idxmax(), "off"]) if S.lab_s.max() > 0 else 0
-    say(f"  labelled seconds together: {S[S.off == 0].lab_s.iloc[0]} at offset 0;"
-        f" same-cow share by offset (second camera's clock +off):")
-    say("    " + "  ".join(f"{int(r.off):+d}:{r.same_share:.0%}" for r in S.iloc[::3].itertuples()))
-    say(f"  best offset {best:+d} s")
+        m = La[["t", "cow"]].merge(Lb[["t", "cow"]].assign(t=Lb.t + off), on=["t", "cow"])
+        scan.append((off, len(m)))
+    S = pd.DataFrame(scan, columns=["off", "same_s"])
+    say("  same-cow seconds on both cameras by offset (second camera's clock +off):")
+    say("    " + "  ".join(f"{int(r.off):+d}:{r.same_s}" for r in S.iloc[::6].itertuples()))
+    top = S.loc[S.same_s.idxmax()]
+    med = max(S.same_s.median(), 1)
+    if top.same_s >= 1.5 * med:
+        best = int(top.off)
+        say(f"  clear peak at {best:+d} s: {top.same_s} s against a median of {med:.0f} s → clock offset")
+    else:
+        best = 0
+        say(f"  no clear peak (best {int(top.off):+d} s: {top.same_s} s, median {med:.0f} s): long still tracks"
+            f" coincide at any offset, so the clock offset can't be read here; using 0")
+    m = La.merge(Lb.assign(t=Lb.t + best), on=["t", "cow"], suffixes=("_a", "_b"))
+    if m.empty:
+        return best, m
+    ex = (m.groupby(["cow", "temp_id_a", "temp_id_b"])
+          .agg(n_s=("t", "size"), t0=("t", "min"), cxa=("cx_a", "median"), cya=("cy_a", "median"),
+               cxb=("cx_b", "median"), cyb=("cy_b", "median"))
+          .sort_values("n_s", ascending=False).head(8).reset_index())
+    say("  longest same-cow pairs on both cameras at once (check in display_tracks.py with Go to track:"
+        " same cow, same moment?):")
+    for r in ex.itertuples():
+        say(f"    cow {r.cow}: {sa[:5]} track {r.temp_id_a} at ({r.cxa:.0f},{r.cya:.0f})  +  {sb[:5]} track"
+            f" {r.temp_id_b} at ({r.cxb:.0f},{r.cyb:.0f}); {r.n_s} s from"
+            f" {pd.Timestamp(r.t0, unit='s'):%H:%M:%S}")
+    ina = Poly(poly_a).contains_points(np.c_[m.cx_a, m.cy_a]).mean()
+    inb = Poly(poly_b).contains_points(np.c_[m.cx_b, m.cy_b]).mean()
+    q = lambda v: f"{np.percentile(v, 5):.0f}–{np.percentile(v, 95):.0f}"
+    say(f"  where (5–95%): first camera x {q(m.cx_a)}, y {q(m.cy_a)}; second camera x {q(m.cx_b)}, y {q(m.cy_b)}"
+        f"  ({m.cow.nunique()} cows)")
+    say(f"  share of those seconds inside the shared zone: first camera {ina:.0%}, second camera {inb:.0%}")
+    return best, m
+
+
+def test_seen_together(A, B, lab, sa, sb, best):
+    say("  seen together in the shared zones:")
     for off in sorted({0, best}):
         g, lb, na, nb = together(A, B, off, lab, sa, sb)
         one = np.mean(na.reindex(nb.index).eq(1).to_numpy() & nb.eq(1).to_numpy()) if len(nb) else 0
@@ -116,54 +166,119 @@ def test_seen_together(A, B, lab, sa, sb):
                 f" ({w.same.mean() if len(w) else float('nan'):.0%})")
         w = g[g.n_uniq >= MIN_TOGETHER_S]
         say(f"     solve's rule (≥ {MIN_TOGETHER_S} s alone on both cameras): {len(w)} pairs, same cow {int(w.same.sum())}")
-    return best
 
 
-def test_position_map(A, B, off, lab, sa, sb):
-    Bo = B.assign(t=B.t + off)
-    both = A.merge(Bo, on="t", suffixes=("_a", "_b"))
-    both["cow_a"] = [lab.get((sa, x)) for x in both.temp_id_a]
-    both["cow_b"] = [lab.get((sb, x)) for x in both.temp_id_b]
-    same = both[both.cow_a.notna() & (both.cow_a == both.cow_b)]
-    fit = same[[cow_half(c) == 0 for c in same.cow_a]]
-    if len(fit) < 30 or fit.cow_a.nunique() < 3:
-        say(f"  position map: too few same-cow seconds to fit ({len(fit)} s, {fit.cow_a.nunique()} cows)")
+def _map(H, x, y):
+    p = cv2.perspectiveTransform(np.c_[x, y].astype(np.float32)[None], H)[0]
+    return p[:, 0], p[:, 1]
+
+
+def _size(X):
+    return np.sqrt(np.clip(X.w.to_numpy() * X.h.to_numpy(), 1, None))
+
+
+def _moving(L):
+    """Seconds in which the cow moves ≥ 0.3 box over ±5 s (still cows fit any offset)."""
+    L = L.sort_values(["temp_id", "t"])
+    g = L.groupby("temp_id")
+    d = np.hypot(g.bx.shift(-5) - g.bx.shift(5), g.by.shift(-5) - g.by.shift(5)) / _size(L)
+    return L.assign(moving=(d >= 0.3).to_numpy())
+
+
+def _fit(m, src, dst):
+    if len(m) < 30 or m.cow.nunique() < 2:
+        return None
+    thr = 0.5 * float(np.median(m[f"sz_{dst}"]))
+    H, _ = cv2.findHomography(m[[f"bx_{src}", f"by_{src}"]].to_numpy(np.float32),
+                              m[[f"bx_{dst}", f"by_{dst}"]].to_numpy(np.float32), cv2.RANSAC, thr)
+    return H
+
+
+def _pairs(La, Lb, off):
+    m = La.merge(Lb.assign(t=Lb.t + off), on=["t", "cow"], suffixes=("_a", "_b"))
+    m["sz_a"] = np.sqrt(np.clip(m.w_a * m.h_a, 1, None))
+    m["sz_b"] = np.sqrt(np.clip(m.w_b * m.h_b, 1, None))
+    return m
+
+
+def test_position_map(Xa, Xb, lab, sa, sb, poly_a, poly_b):
+    """Position map between the two pictures. Clock offset = the offset at which a
+    map fitted on the other cows places each cow's MOVING seconds best. Then, leaving one
+    cow out at a time: map that cow's tracks (inside the shared zone) onto the
+    other camera and name the nearest track there (within one box size), voted
+    over the seconds; 'clear' = the winner has ≥ 2× the runner-up's seconds."""
+    La, Lb = _moving(labelled(Xa, lab, sa)), _moving(labelled(Xb, lab, sb))
+    common = set(La.cow) & set(Lb.cow)
+    La, Lb = La[La.cow.isin(common)], Lb[Lb.cow.isin(common)]
+    if len(common) < 3:
+        say("  position map: fewer than 3 cows labelled on both cameras")
         return
-    H, inl = cv2.findHomography(fit[["bx_a", "by_a"]].to_numpy(np.float32),
-                                fit[["bx_b", "by_b"]].to_numpy(np.float32), cv2.RANSAC, 25.0)
-    if H is None:
-        say("  position map: homography fit failed")
+    curve = []
+    for off in range(-600, 601, 20):
+        m = _pairs(La, Lb, off)
+        mv = m[m.moving_a | m.moving_b]
+        errs = []
+        for cow, g in mv.groupby("cow"):            # each cow's moving seconds, map fitted on the others
+            if len(g) < 5:
+                continue
+            H = _fit(m[m.cow != cow], "a", "b")
+            if H is None:
+                continue
+            x, y = _map(H, g.bx_a, g.by_a)
+            errs.append(np.hypot(x - g.bx_b, y - g.by_b) / g.sz_b)
+        if len(errs) < 3:
+            continue
+        e = np.concatenate(errs)
+        curve.append((off, float(np.median(e)), len(e)))
+    if not curve:
+        say("  position map: too few moving same-cow seconds at any offset")
         return
-    test = same[[cow_half(c) == 1 for c in same.cow_a]]
-    if len(test):
-        pt = cv2.perspectiveTransform(test[["bx_a", "by_a"]].to_numpy(np.float32)[None], H)[0]
-        err = np.hypot(pt[:, 0] - test.bx_b.to_numpy(), pt[:, 1] - test.by_b.to_numpy())
-        say(f"  position map: fitted on {len(fit)} s / {fit.cow_a.nunique()} cows ({int(inl.sum())} inliers);"
-            f" error on {test.cow_a.nunique()} other cows: median {np.median(err):.0f} px, p90 {np.percentile(err, 90):.0f} px")
-    # naming test: test-half labelled tracks on camera A, every track in the zone on camera B
-    At = A[[lab.get((sa, x)) is not None and cow_half(lab[(sa, x)]) == 1 for x in A.temp_id]]
-    if At.empty:
-        return
-    pt = cv2.perspectiveTransform(At[["bx", "by"]].to_numpy(np.float32)[None], H)[0]
-    At = At.assign(mx=pt[:, 0], my=pt[:, 1])
-    m = At.merge(Bo[["t", "temp_id", "bx", "by"]], on="t", suffixes=("", "_b"))
-    m["d"] = np.hypot(m.mx - m.bx_b, m.my - m.by_b)
-    m = m.sort_values("d")
-    first = m.groupby(["temp_id", "t"]).head(1)
-    sec_d = m.groupby(["temp_id", "t"]).d.nth(1)
-    first = first[first.d <= MAP_RADIUS_PX]
-    votes = first.groupby(["temp_id", "temp_id_b"]).size().rename("v").reset_index()
-    votes = votes.sort_values("v", ascending=False).groupby("temp_id").head(1)
-    votes = votes[votes.v >= VOTE_MIN_S]
-    votes["cow_a"] = [lab[(sa, x)] for x in votes.temp_id]
-    votes["cow_b"] = [lab.get((sb, x)) for x in votes.temp_id_b]
-    k = votes.dropna(subset=["cow_b"])
-    say(f"  position map naming: {At.temp_id.nunique()} test tracks in the zone, {len(votes)} matched"
-        f" (≥ {VOTE_MIN_S} s within {MAP_RADIUS_PX} px); match labelled: {len(k)},"
-        f" same cow {int((k.cow_a == k.cow_b).sum())} ({(k.cow_a == k.cow_b).mean() if len(k) else float('nan'):.0%})")
-    if len(first):
-        amb = (sec_d.reindex(first.set_index(['temp_id', 't']).index).to_numpy() < 1.5 * first.d.to_numpy()).mean()
-        say(f"     seconds where the runner-up track is within 1.5× the nearest's distance: {amb:.0%}")
+    C = pd.DataFrame(curve, columns=["off", "err", "n"])
+    say("  position map, error of moving cows (box sizes) by offset:")
+    say("    " + "  ".join(f"{int(r.off):+d}:{r.err:.2f}" for r in C.iloc[::3].itertuples()))
+    best = int(C.loc[C.err.idxmin(), "off"])
+    say(f"  best offset {best:+d} s (error {C.err.min():.2f} box on {int(C.loc[C.err.idxmin(), 'n'])} moving s;"
+        f" at 0: {C[C.off == 0].err.iloc[0] if (C.off == 0).any() else float('nan'):.2f})")
+
+    m = _pairs(La, Lb, best)
+    Xbs = Xb.assign(t=Xb.t + best)                       # second camera on the first camera's clock
+    for src, dst, Xs, Xd, ss, sd, poly in (("a", "b", Xa, Xbs, sa, sb, poly_a), ("b", "a", Xbs, Xa, sb, sa, poly_b)):
+        res = []
+        Xs_z = Xs[in_zone(Xs, poly)]
+        Xd_ = Xd.drop_duplicates(["temp_id", "t"]).assign(sz=_size(Xd.drop_duplicates(["temp_id", "t"])))
+        for cow in sorted(common):
+            H = _fit(m[m.cow != cow], src, dst)
+            if H is None:
+                continue
+            tr = [t for (s_, t), c in lab.items() if s_ == ss and c == cow]
+            S = Xs_z[Xs_z.temp_id.isin(tr)].drop_duplicates(["temp_id", "t"])
+            if S.empty:
+                continue
+            x, y = _map(H, S.bx, S.by)
+            S = S.assign(mx=x, my=y)
+            S = S[(S.mx >= 0) & (S.mx < 720) & (S.my >= 0) & (S.my < 576)]
+            j = S[["temp_id", "t", "mx", "my"]].merge(Xd_[["temp_id", "t", "bx", "by", "sz"]], on="t", suffixes=("", "_d"))
+            if j.empty:
+                continue
+            j["d"] = np.hypot(j.mx - j.bx, j.my - j.by) / j.sz
+            j = j.sort_values("d").groupby(["temp_id", "t"]).head(1)
+            j = j[j.d <= 1.0]
+            for tid, g in j.groupby("temp_id"):
+                v = g.temp_id_d.value_counts()
+                if v.iloc[0] < VOTE_MIN_S:
+                    continue
+                clear = len(v) == 1 or v.iloc[0] >= 2 * v.iloc[1]
+                got = lab.get((sd, int(v.index[0])))
+                res.append((cow, tid, got, clear))
+        R = pd.DataFrame(res, columns=["cow", "tid", "got", "clear"])
+        if R.empty:
+            say(f"  naming {ss[:5]}→{sd[:5]}: nothing matched")
+            continue
+        k = R[R.got.notna()]
+        kc = k[k.clear]
+        say(f"  naming {ss[:5]}→{sd[:5]} (leave one cow out, {R.cow.nunique()} cows): {len(R)} tracks matched,"
+            f" match labelled {len(k)}: right {int((k.got == k.cow).sum())} ({(k.got == k.cow).mean() if len(k) else float('nan'):.0%});"
+            f" clear {len(kc)}: right {int((kc.got == kc.cow).sum())} ({(kc.got == kc.cow).mean() if len(kc) else float('nan'):.0%})")
 
 
 def test_handover(Sa, Sb, lab, sa, sb, poly_a, poly_b, ca, cb):
@@ -228,8 +343,9 @@ def main():
                     f" {B.t.nunique()} on the second")
                 Ad = A.drop_duplicates(["temp_id", "t"])
                 Bd = B.drop_duplicates(["temp_id", "t"])
-                off = test_seen_together(Ad[["temp_id", "t"]], Bd[["temp_id", "t"]], lab, sa, sb)
-                test_position_map(Ad, Bd, off, lab, sa, sb)
+                off, same = test_overlap(Xa, Xb, lab, sa, sb, zp.zone_a_poly, zp.zone_b_poly)
+                test_seen_together(Ad[["temp_id", "t"]], Bd[["temp_id", "t"]], lab, sa, sb, off)
+                test_position_map(Xa, Xb, lab, sa, sb, zp.zone_a_poly, zp.zone_b_poly)
                 Sa = pd.read_parquet(ia["d"] / "track_summary.parquet")
                 Sb = pd.read_parquet(ib["d"] / "track_summary.parquet")
                 test_handover(Sa, Sb, lab, sa, sb, zp.zone_a_poly, zp.zone_b_poly, sa[:5], sb[:5])

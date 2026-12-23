@@ -253,6 +253,25 @@ Read-only check against the hand labels, run on the synced summaries (`python3 z
 
 12 Jul, cam 33 ↔ cam 38 afternoon (23 Dec): the shared zone holds a track only 2,336 s of 9.1 h on cam 33, and labelled tracks are there together for 13 s, so nothing can be measured; handovers: the nearest labelled start is the same cow 2 of 9 times. Cam 26 ↔ cam 38 still to run: its per-second files are too large for Claude's Drive access.
 
+### `build_cow_timeline.py` — cow × window table for the calving model
+
+One row per group cow (`group_list.py`) per window (`identity.yaml timeline.window_min`, 5 min), on every day with collar files or video. Reads a solve run's `identity_assignments.parquet` and the sessions' `track_seconds.parquet`; collars from Drive's day cache or `--collar-dir`. Times are the cameras' local clock; `collar_offset_s` shifts the collars.
+
+- **Sensor columns** — `f12_mean`, `f23_mean`, `v_mean`, `beh_n`: behaviour samples averaged as they are (they are per-sample values; reconcile's old timeline differenced them, which was wrong). `kin_x/y/z/r`, `kin_cover`: the cumulative kinetic counters' increase, spread evenly between readings and shared out over the windows; reading pairs more than `kinetic_max_gap_s` (45 min) apart or with a counter drop count as no data (reconcile's old timeline carried values forward without limit).
+- **Vision columns** — `vis_s` (seconds seen, once per second across cameras), `vis_cameras`, `vis_tracks`, `night_share`; `lying_share`, `posture_s`, `lie_downs`, `stand_ups` (changes between lying and standing runs ≥ 60 s within one track); `move`, `move_rate` (box-centre path in box sizes, per minute); `id_conf`, `id_conf_min`, `id_s_label / appearance / spread / collar`, `id_contested_s` (how sure the name is, so the dataset step can filter).
+- **`modality_mask`** — 1 sensor_ok (≥ 1 behaviour sample or kinetic cover ≥ 50%), 2 vision_ok (seen ≥ 20% of the window), 4 reid_ok (vision_ok and `id_conf` ≥ 0.85).
+- **Adding a feature**: a function in the `FEATURES` registry (`@feature("vision", "name")`; sources `behavior`, `kinetic`, `vision`) that takes the source's rows with `cow_id` and `win` and returns columns indexed by (cow_id, win), plus its name in `timeline.sensor_features` / `vision_features`. The vision rows carry every `track_seconds` column (box, confidence, quality, night, posture and facing counts) and the unit's camera, key, confidence and source.
+
+Output `<run>/timeline/` (`--out`; `--upload` → Drive next to the run): `cow_timeline.parquet`, `timeline.json` (days, coverage per modality, settings), `identity.yaml`. `--sensor-only` needs no run (e.g. Sep–Oct for the sensor-only baseline); `--window-min 15` to compare window lengths.
+
+```
+python3 build_cow_timeline.py                                  # latest run; its days + every collar day
+python3 build_cow_timeline.py --run 20261223_225839_5be40e --from 2026-07-11 --to 2026-07-30
+python3 build_cow_timeline.py --sensor-only --from 2026-09-01 --to 2026-10-21
+```
+
+Window length, 22 Dec run of 12 Jul: named stretches last a median 4.5 min (gaps ≤ 1 min merged); of the cow-windows with video, 71% are at least half filled at 5 min, 52% at 15 min, so 5 min is the default. Lie-down runs: a 10 s minimum gives 2.8 lie-downs per hour seen (posture flicker), 60 s gives 0.56, close to a cow's 10–14 lying bouts a day. Test on 4 of its sessions with collar CSVs moved onto 11–13 Jul: daily kinetic sums and behaviour means match a direct calculation, and totals are equal at 5 and 15 min; under 2 s for 3 days.
+
 ### `organize_videos.py` — unpack the zips into dated folders of loose videos
 
 Some zips hold videos from other dates than their name (20260711.zip held 30 Jun – 1 Jul), so the videos are re-filed by the date in their own name. For each zip under `raw_data/` (one at a time; the next downloads while the current uploads): download → for each video, take the date from its `S<YYYYMMDDhhmmss>` start → upload to `raw_data/videos/<YYYY-MM-DD>/<name>` → check its size on Drive → delete the local copy → delete the local zip. The zips on Drive are never changed. Skips videos already there with the same size; a video in two zips is uploaded once (a size mismatch is logged as a conflict, first copy kept). `raw_data/videos/index.csv` lists every video: date, camera, start, end, size, source zip, status (uploaded / already_there / duplicate / conflict / no_date). Resumable from `~/thesis_workspace/organize/state.json`; reuses batch_runner's complete zips (read only).
@@ -992,7 +1011,7 @@ raw_data/videos/                            # LOCAL ONLY — never synced
   - [x] Pen filter — exclusion zones per camera and a minimum box size, before stitching (`pen_filter:`)
   - [ ] Collar rounds on real collar data (12 Jul): keep them if they confirm or name stretches, else `collar.stretch_rounds: 0`
   - [ ] Check `audit_stitches.csv` by eye (30 links) to measure the stitching error rate
-  - [ ] `build_cow_timeline.py` — cow × window timeline with `modality_mask` for the model
+  - [x] `build_cow_timeline.py` — cow × window timeline with `modality_mask` for the model (feature registry; vision features from the summaries only — keypoint geometry would need new summaries)
   - [ ] `identity_metrics.py` — thesis figures from the summaries and decision tables
   - [x] `display_tracks.py` reads per-session `tracks.db`; [ ] `assign_identity.py`, `pipeline_check.py` still read the canonical DB
 - [ ] Scale the frame-count thresholds for `sampling.save_every: 3` (`noise_filter.min_detections`, `gallery.min_embeds`, `cosine_resolver.min_embeds`, `vision.min_slot_frames`, `robust_mean.min_frames_for_trim`, `id_switch.min_frames`, `timeline.embed_mean_min_frames`) — still their save_every-1 values, so each now requires 3× the time; `pipeline_check selfcheck` prints them in seconds. Or convert them to seconds in params so they follow save_every.
