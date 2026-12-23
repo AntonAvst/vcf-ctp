@@ -33,9 +33,9 @@ stitching:
 pen_filter:
   # Applied first, to raw tracks: tracks set aside here are never stitched, linked or
   # named (they stay in tracks.parquet with their reason). --no-pen-filter turns it off.
-  exclude_share: 0.8        # a track is set aside when its box centre is inside an exclusion
-                            #   zone this share of its seconds (12 Jul: no labelled track reaches
-                            #   0.8; one cam-33 labelled track has 0.53)
+  exclude_share: 0.95       # a track is set aside when its box centre is inside an exclusion
+                            #   zone this share of its seconds (12 Jul: at 0.8 two labelled
+                            #   cam-26 morning tracks, 0.91 each, were set aside; raised 23 Dec)
   min_box_px: 25            # ...or when its median box size, sqrt(w·h) in px, is below this. One
                             #   number for every camera, or {"רפת 26": 30, default: 25}. 12 Jul:
                             #   below 25 px are mostly 1–3 s fragments; the smallest labelled
