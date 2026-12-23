@@ -26,7 +26,7 @@ Idempotency key
 Usage
 -----
   python3 calving_ledger_ingest.py \\
-      --file  calving_data_gazit_202609202610.xlsx \\
+      --file  gazit_calving_20260101_20261223.xlsx \\
       --farm  gazit
 
   # Parse + validate only, write nothing:
@@ -96,6 +96,8 @@ def _month_to_season(month: int) -> str:
 
 _BREECH_KEYWORDS = {
     "הפוכה",      # Hebrew: "reversed / inverted" (breech presentation)
+    "הפוך",       # masculine form; ends in final kaf, so it does not
+                  # match inside "הפוכה" and needs its own entry
     "breech",
     "backwards",
 }
@@ -305,6 +307,10 @@ def _load_existing_events(conn: sqlite3.Connection) -> pd.DataFrame:
             conn,
             parse_dates=["calving_dt"],
         )
+        # reconcile.py's older table stores real_id as INTEGER; the adapters
+        # give strings. Compare as strings, or a cow's earlier calvings
+        # already in the DB are never found.
+        df["real_id"] = df["real_id"].astype(str)
         return df
     except Exception:
         return pd.DataFrame(

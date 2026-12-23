@@ -607,9 +607,12 @@ vector      = L2( Σ weight × row.vector / Σ weight )     over active rows, we
 - event_id (PK, FK → calving_ledger)
 - **Direct from ledger:** parity, gestation_days, days_in_milk, dry_days, milk_at_dryoff, dry_off_scc, n_calves
 - **Derived from calving_dt:** calving_hour, calving_month, calving_season
-- **Derived from notes:** is_breech
+- **Derived from notes:** is_breech (note contains "הפוך"/"הפוכה" or "breech"/"backwards")
 - **Cross-event (prior calving for same cow):** days_since_last_calving, prior_outcome, prior_n_calves
 - notes_raw — cleaned free-text
+- **Kept as recorded, not model inputs:** sire_id, sire_name (known before calving; could become features later)
+- **Known only after the calving — `post_` prefix, never model inputs:** post_calving_type_raw (the ledger's own word, e.g. "קלה" = easy, which `outcome` maps to Unassisted), post_calf1_id / post_calf2_id, post_calf1_fate / post_calf2_fate (`alive` | `dead_24h`), post_calf1_sex / post_calf2_sex (`F` | `M`), post_exit_date (date the cow left the herd). n_calves, notes_raw, is_breech and calving_hour are also known only after the calving.
+- Every column of the source file is stored (Gazit: only the row number is dropped); a column the adapter doesn't know is kept under its own name with a warning
 - All feature columns are nullable — missing data is a first-class value, not an error
 - Schema is additive: new farm-specific columns trigger `ALTER TABLE ADD COLUMN` automatically
 
@@ -745,10 +748,10 @@ python3 reconcile.py --session cam33_6_S20260616100001_E20260616110000
 
 # 5. Ingest calving ledger (once per farm file — idempotent)
 python3 calving_ledger_ingest.py \
-    --file  ~/thesis_workspace/raw_data/gazit_calving_events_202505_202605.xlsx \
+    --file  ~/thesis_workspace/raw_data/gazit_calving_20260101_20261223.xlsx \
     --farm  gazit
     # add --dry_run to validate without writing
-    # add --overwrite to re-ingest an already-loaded file
+    # add --overwrite to re-ingest an already-loaded file (also fills new columns on old rows)
 
 # 6. Validate config after editing
 python3 config.py
@@ -991,16 +994,9 @@ raw_data/videos/                            # LOCAL ONLY — never synced
 - [ ] Move from strict hierarchical override to a fused confidence score once ≥3–4 matching signals exist, keeping manual as a hard override.
 - [ ] Configurable ID-matching hierarchy (e.g. manual > kinetic = cosine > ocr) with tie-break rules.
   - [ ] Calibrate `gallery.contribution.drift_gate_cosine` on the stored `drift` of kinetic contributions; consider a per-cow adaptive threshold (from each cow's own drift history) instead of one global value
-- [x] Robust session mean + ID-switch flag — `appearance_quality.robust_mean` / `id_switch`, flags in `id_switch_flags` (Key Design Decision 27)
   - [ ] Calibrate `id_switch.min_gap` / `max_interleave_frac` on real switches
 ---
-- [ ] retrain pose estimator — **in progress**, new 26-kp scheme (`cow-pose-estimation-2` v2, Roboflow, Nov 2026; see Pose Keypoint Index Map). Masked vs. raw crops as training input still undecided (masked-crop training would be an out-of-distribution shift for the current pose model).
-  - [ ] Training run in progress (YOLOv8n-pose, backbone-transfer from COCO-pretrained weights); first attempt OOM-killed by WSL2 at epoch 4, resumed with lower `--workers`/`--batch`.
-  - [ ] Validate the trained model (pose mAP, qualitative spot-check) before pointing `params.yaml` → `models.pose` at it — the old 19-kp model stays in production until then.
   - [ ] Calibrate the new limb-extension thresholds and re-validate `vision.posture` / `vision.facing` against the new scheme — see Calibration.
-  - [ ] Old sessions' 19-wide `kps.parquet` files are not migrated; still no versioning strategy for mixed-width historical data once the new model goes live.
-- [ ] Cross-check a Boundary Rendezvous pairing against independent identity claims already on record elsewhere (non-adjacent-camera conflict case) — explicitly deferred, not yet designed
-- [ ] decide what to do with clumping — **blocked on evaluation**, see below
 ---
 - [x] **convert yolo detector with yolo segmentor**
   - [ ] **No dedicated held-out clumped/touching-cow eval set was built** (explicit decision, not an oversight) — the standard random `test` split (~86 images) is the only current signal on clumping performance, and it may under-represent clumped frames since they're rare in the data. **Clumping-fix quality is therefore still unverified** — this is the open item blocking "decide what to do with clumping" above
