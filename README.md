@@ -223,8 +223,9 @@ Reads the farm's daily status export (`daily_status_*.csv` in `storage.collar_fo
 
 ### `solve_identities.py` — identity solve over all session summaries
 
-Runs on the session summaries only (`outputs/<sid>/summary/`, synced to `~/thesis_workspace/identity/summaries/` with `--sync`), so a run over every session takes seconds to minutes; settings are in `config/identity.yaml` (separate from the frozen `params.yaml`, copied into every run). **Part 1: the track graph** (steps 1–4). **Part 2: identities** (steps 5–10): anchors from hand labels, appearance and collars, spread along the graph under the constraints. `--stitch-only` runs part 1 alone.
+Runs on the session summaries only (`outputs/<sid>/summary/`, synced to `~/thesis_workspace/identity/summaries/` with `--sync`), so a run over every session takes seconds to minutes; settings are in `config/identity.yaml` (separate from the frozen `params.yaml`, copied into every run). **Part 1: the track graph** (steps 0–4). **Part 2: identities** (steps 5–10): anchors from hand labels, appearance and collars, spread along the graph under the constraints. `--stitch-only` runs part 1 alone.
 
+0. **Pen filter** (`pen_filter:`), before anything else: a raw track is set aside when its box centre is inside one of its camera's exclusion zones (polygons over the other pens seen through the fence, 720×576 px, drawn per camera) in ≥ 80% of its seconds (`exclude_share`), or when its median box size √(w·h) is below `min_box_px` (25 px; one number, or per camera). Set-aside tracks are never stitched, linked or named; they stay in `tracks.parquet` with their reason (`pen`: `excluded_zone` / `too_small`) and `zone_share`. A label on a set-aside track gets the status `excluded` (the zone or the limit is then wrong). `--no-pen-filter` turns it off to compare.
 1. **Stitching** within a camera, also across consecutive video files: `short` links bridge tracker dropouts ≤ 8.5 s by position (as `tracklet_stitch.py`); `still` links rejoin a cow re-detected at the same spot up to 2 min later, needing appearance (cos ≥ 0.85) or a near-exact spot (≤ 0.1 box). A link is skipped when a real rival (another track overlapping in time) costs nearly as much; a later fragment at the same spot is not a rival.
 2. **Noise filter** on the stitched chains (< 2 s or < 8 rows).
 3. **Duplicates**: two chains on one camera whose boxes overlap (IoU ≥ 0.5) in most of their shared seconds — two boxes on one cow.
@@ -236,11 +237,13 @@ Runs on the session summaries only (`outputs/<sid>/summary/`, synced to `~/thesi
 9. **Spread**: best-first from all anchors along part 1's links, reconnect links (a chain ending and one starting ≤ 10 min later on the same camera, reachable at walking speed, alike, each other's best) and cross-camera zone links. Confidence = anchor × link weights; a crowded link (huddle: boxes packed together around it) × 0.5 ends it. Stops below 0.5, after 3 links between chains, or 30 min from the anchor; refused where the cow is already elsewhere at that time. A unit two cows reach about equally is left unnamed.
 10. **Collar rounds** (`collar.stretch_rounds`, 2): after the spread, each cow's named units on one camera (gaps ≤ 10 min) are joined into a stretch and checked against the collars — *confirmed* → anchor; another cow accepted → *contradicted*: the stretch's spread and appearance names are dropped, hand-labelled units keep theirs; neither → *unconfirmed*, kept (collars alone are weak). Unnamed chains joined along stitch and reconnect links are scored too and *named* when accepted. Then the spread runs again.
 
-Run folder `~/thesis_workspace/identity/runs/<run_id>/` (`--upload` → `identity/runs/` on Drive): `tracks.parquet`, `chains.parquet` (with per-mode chain embeddings), `stitch_candidates.parquet` (every candidate and its decision), `same_camera_pairs.parquet`, `audit_stitches.csv` (30 random links to check in `display_tracks.py` with "Go to track"), `identity.yaml`, `run.json` (funnel, stitching decisions, chain lengths, chain consistency, constraint counts, timings). Part 2 adds: `identity_assignments.parquet` (one row per named unit: cow, source, confidence, anchor, links followed), `labels.parquet`, `holdout_check.parquet`, `anchors.parquet`, `appearance_matches.parquet` (best and runner-up cow per compared unit), `collar_matches.parquet` (every chain, round 0, and stretch, rounds ≥ 1: best cow, r, margin, p, status, unit keys; for labelled ones the labelled cow's rank), `propagation_links.parquet`, `conflicts.parquet`, `huddles.parquet`; `run.json` gets coverage, held-out precision (and false-name rate by cow), and collar and appearance summaries.
+Run folder `~/thesis_workspace/identity/runs/<run_id>/` (`--upload` → `identity/runs/` on Drive): `tracks.parquet`, `chains.parquet` (with per-mode chain embeddings), `stitch_candidates.parquet` (every candidate and its decision), `same_camera_pairs.parquet`, `audit_stitches.csv` (30 random links to check in `display_tracks.py` with "Go to track"), `identity.yaml`, `run.json` (funnel, pen filter per camera, stitching decisions, chain lengths, chain consistency, constraint counts, timings). Part 2 adds: `identity_assignments.parquet` (one row per named unit: cow, source, confidence, anchor, links followed), `labels.parquet`, `holdout_check.parquet`, `anchors.parquet`, `appearance_matches.parquet` (best and runner-up cow per compared unit), `collar_matches.parquet` (every chain, round 0, and stretch, rounds ≥ 1: best cow, r, margin, p, status, unit keys; for labelled ones the labelled cow's rank), `propagation_links.parquet`, `conflicts.parquet`, `huddles.parquet`; `run.json` gets coverage, held-out precision (and false-name rate by cow), and collar and appearance summaries.
 
 First run, 11 sessions (30 Jun – 1 Jul, 41 camera-hours): 20,806 raw tracks → 9,852 links → 7,727 chains after the noise filter (0.4% of track-seconds dropped); track-seconds in chains ≥ 10 min 46% → 61%; 1.4% of multi-track chains contain a pair of tracks that look unalike (cos < 0.7), i.e. an estimated ~5% of chains with a wrong link, to be checked by eye. 10 s per run.
 
 12 Jul (9 of 11 sessions, labels only, 5 held-out draws): appearance anchors raise named track-time from 7.5% to 9.4% and held-out labels named from 39 to 69 of 225, at the same 87% precision; a cow with no label gets a wrong name on 8.5% of her tracks (3.8% without). Collars (21 Dec, 11 sessions): 8 of 158 chains accepted; on 14 chains with one labelled cow, the labelled cow ranked first 4 times. A run with collars takes ~5 min.
+
+Pen filter, 12 Jul (8 of 11 sessions, labels only; 23 Dec): the zones set aside 31% / 25% / 17% of tracks on cams 26 / 33 / 38 (20% / 8% / 13% of track-seconds), the 25 px limit another 228 / 69 / 21 tracks (2.2% / 0.5% / 0.1% of track-seconds, mostly 1–3 s fragments). No labelled track is set aside (the highest zone share of a labelled track is 0.53). Without the filter, 18 tracks in the other pens got a cow's name (by appearance or spread) and 142 stitch links joined a cow in the pen to a fragment in another pen; with it, 25 other links in the pen are made instead. Held-out labels are unchanged (29 right, 4 wrong, 54 unnamed).
 
 ### `organize_videos.py` — unpack the zips into dated folders of loose videos
 
@@ -607,12 +610,9 @@ vector      = L2( Σ weight × row.vector / Σ weight )     over active rows, we
 - event_id (PK, FK → calving_ledger)
 - **Direct from ledger:** parity, gestation_days, days_in_milk, dry_days, milk_at_dryoff, dry_off_scc, n_calves
 - **Derived from calving_dt:** calving_hour, calving_month, calving_season
-- **Derived from notes:** is_breech (note contains "הפוך"/"הפוכה" or "breech"/"backwards")
+- **Derived from notes:** is_breech
 - **Cross-event (prior calving for same cow):** days_since_last_calving, prior_outcome, prior_n_calves
 - notes_raw — cleaned free-text
-- **Kept as recorded, not model inputs:** sire_id, sire_name (known before calving; could become features later)
-- **Known only after the calving — `post_` prefix, never model inputs:** post_calving_type_raw (the ledger's own word, e.g. "קלה" = easy, which `outcome` maps to Unassisted), post_calf1_id / post_calf2_id, post_calf1_fate / post_calf2_fate (`alive` | `dead_24h`), post_calf1_sex / post_calf2_sex (`F` | `M`), post_exit_date (date the cow left the herd). n_calves, notes_raw, is_breech and calving_hour are also known only after the calving.
-- Every column of the source file is stored (Gazit: only the row number is dropped); a column the adapter doesn't know is kept under its own name with a warning
 - All feature columns are nullable — missing data is a first-class value, not an error
 - Schema is additive: new farm-specific columns trigger `ALTER TABLE ADD COLUMN` automatically
 
@@ -748,10 +748,10 @@ python3 reconcile.py --session cam33_6_S20260616100001_E20260616110000
 
 # 5. Ingest calving ledger (once per farm file — idempotent)
 python3 calving_ledger_ingest.py \
-    --file  ~/thesis_workspace/raw_data/gazit_calving_20260101_20261223.xlsx \
+    --file  ~/thesis_workspace/raw_data/gazit_calving_events_202505_202605.xlsx \
     --farm  gazit
     # add --dry_run to validate without writing
-    # add --overwrite to re-ingest an already-loaded file (also fills new columns on old rows)
+    # add --overwrite to re-ingest an already-loaded file
 
 # 6. Validate config after editing
 python3 config.py
@@ -981,6 +981,7 @@ raw_data/videos/                            # LOCAL ONLY — never synced
   - [x] Per-session summary — `summarize_session.py` (per raw `temp_id`, no identity decisions), run by `batch_runner.py` before local outputs are deleted, `--from-drive` for sessions already tracked
   - [x] `solve_identities.py` part 1 — stitching (short + still), noise filter, duplicates, constraint statistics; run folders with decision tables and `run.json`
   - [x] `solve_identities.py` part 2 — hand-label, appearance and collar anchors, spread both ways in time under the constraints, collar check of joined stretches; held-out hand labels by track or by cow
+  - [x] Pen filter — exclusion zones per camera and a minimum box size, before stitching (`pen_filter:`)
   - [ ] Collar rounds on real collar data (12 Jul): keep them if they confirm or name stretches, else `collar.stretch_rounds: 0`
   - [ ] Check `audit_stitches.csv` by eye (30 links) to measure the stitching error rate
   - [ ] `build_cow_timeline.py` — cow × window timeline with `modality_mask` for the model
@@ -994,9 +995,16 @@ raw_data/videos/                            # LOCAL ONLY — never synced
 - [ ] Move from strict hierarchical override to a fused confidence score once ≥3–4 matching signals exist, keeping manual as a hard override.
 - [ ] Configurable ID-matching hierarchy (e.g. manual > kinetic = cosine > ocr) with tie-break rules.
   - [ ] Calibrate `gallery.contribution.drift_gate_cosine` on the stored `drift` of kinetic contributions; consider a per-cow adaptive threshold (from each cow's own drift history) instead of one global value
+- [x] Robust session mean + ID-switch flag — `appearance_quality.robust_mean` / `id_switch`, flags in `id_switch_flags` (Key Design Decision 27)
   - [ ] Calibrate `id_switch.min_gap` / `max_interleave_frac` on real switches
 ---
+- [ ] retrain pose estimator — **in progress**, new 26-kp scheme (`cow-pose-estimation-2` v2, Roboflow, Nov 2026; see Pose Keypoint Index Map). Masked vs. raw crops as training input still undecided (masked-crop training would be an out-of-distribution shift for the current pose model).
+  - [ ] Training run in progress (YOLOv8n-pose, backbone-transfer from COCO-pretrained weights); first attempt OOM-killed by WSL2 at epoch 4, resumed with lower `--workers`/`--batch`.
+  - [ ] Validate the trained model (pose mAP, qualitative spot-check) before pointing `params.yaml` → `models.pose` at it — the old 19-kp model stays in production until then.
   - [ ] Calibrate the new limb-extension thresholds and re-validate `vision.posture` / `vision.facing` against the new scheme — see Calibration.
+  - [ ] Old sessions' 19-wide `kps.parquet` files are not migrated; still no versioning strategy for mixed-width historical data once the new model goes live.
+- [ ] Cross-check a Boundary Rendezvous pairing against independent identity claims already on record elsewhere (non-adjacent-camera conflict case) — explicitly deferred, not yet designed
+- [ ] decide what to do with clumping — **blocked on evaluation**, see below
 ---
 - [x] **convert yolo detector with yolo segmentor**
   - [ ] **No dedicated held-out clumped/touching-cow eval set was built** (explicit decision, not an oversight) — the standard random `test` split (~86 images) is the only current signal on clumping performance, and it may under-represent clumped frames since they're rare in the data. **Clumping-fix quality is therefore still unverified** — this is the open item blocking "decide what to do with clumping" above

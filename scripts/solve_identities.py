@@ -7,6 +7,10 @@ MB per session), never on the raw per-frame data, so a run over every session
 takes minutes and can be repeated freely while settings are tuned.
 
 PART 1 — the track graph, no identities yet:
+  0. pen filter  tracks whose box centre is inside a camera's exclusion zone (other
+                 pens) most of the time, and tracks with tiny boxes, are set aside
+                 before anything else: they are never stitched, linked or named
+                 (--no-pen-filter turns this off, to compare)
   1. stitching   join one cow's track fragments within a camera (also across
                  two consecutive video files): 'short' dropouts by position,
                  'still' re-detections of a cow that stayed in place by position
@@ -41,7 +45,8 @@ PART 2 — identities (skipped with --stitch-only):
                  spread again (collar.stretch_rounds times at most)
 
 Each run writes a folder (default ~/thesis_workspace/identity/runs/<run_id>/):
-  tracks.parquet            every raw track: its chain, position in it
+  tracks.parquet            every raw track: its chain, position in it, pen-filter
+                            reason (excluded_zone / too_small / empty) and zone share
   chains.parquet            one row per stitched chain: camera, time span, size,
                             noise flag, embedding per camera mode
   stitch_candidates.parquet every candidate link and what was decided (linked,
@@ -78,6 +83,7 @@ Usage (from scripts/):
     python3 solve_identities.py --upload                    # also copy the run folder to Drive
     python3 solve_identities.py --days 2026-07-12 --no-collar   # labels only
     python3 solve_identities.py --stitch-only               # part 1 only
+    python3 solve_identities.py --days 2026-07-12 --no-pen-filter   # keep other pens' cows (to compare)
     python3 solve_identities.py --days 2026-07-12 --holdout-by cow   # test on whole held-out cows
     # local copies instead of Drive:
     python3 solve_identities.py --labels DIR --group-list FILE --collar-dir DIR
@@ -129,6 +135,7 @@ REQUIRED = {
                   "still_max_gap_s", "still_max_dist", "still_min_cos", "max_size_ratio",
                   "ambiguity_margin", "veto_cos", "min_eff_frames_for_cos",
                   "still_no_cos_max_dist", "gap_cost_per_s"],
+    "pen_filter": ["exclude_share", "min_box_px", "exclusion_zones"],
     "noise_filter": ["min_duration_s", "min_rows"],
     "constraints": ["same_camera_max_overlap_s", "duplicate_iou", "duplicate_share",
                     "max_speed_body_per_s", "max_speed_base", "camera_clock_tolerance_s",
@@ -276,6 +283,68 @@ def pair_cos(emb, a: np.ndarray, b: np.ndarray, min_eff: float) -> np.ndarray:
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Stitching
 # ─────────────────────────────────────────────────────────────────────────────
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 0. Pen filter
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _per_camera(value, cam: str, default=None):
+    """A setting given as one number for every camera, or as {camera: number}
+    with an optional "default" key."""
+    if isinstance(value, dict):
+        return value.get(cam, value.get("default", default))
+    return value if value is not None else default
+
+
+def pen_filter(T: pd.DataFrame, X: pd.DataFrame, pf) -> tuple[np.ndarray, np.ndarray]:
+    """→ (reason, zone_share) per track.
+
+    zone_share  share of the track's seconds whose box centre is inside one of its
+                camera's exclusion zones (other pens seen through the fence)
+    reason      'excluded_zone' when zone_share ≥ exclude_share, else 'too_small'
+                when the track's median box size (sqrt(w·h), px) is below
+                min_box_px, else ''"""
+    zones = vars(pf.exclusion_zones) if isinstance(pf.exclusion_zones, SimpleNamespace) \
+        else (pf.exclusion_zones or {})
+    unknown = sorted(set(zones) - set(T.camera.unique()))
+    if unknown:
+        log(f"pen filter: exclusion zones for cameras not in this run: {unknown}")
+    inside = np.zeros(len(X), bool)
+    cams = X.camera.to_numpy()
+    for cam, polys in zones.items():
+        m = cams == cam
+        if not m.any():
+            continue
+        cx, cy = X.cx.to_numpy()[m], X.cy.to_numpy()[m]
+        hit = np.zeros(m.sum(), bool)
+        for poly in polys or []:
+            hit |= _in_poly(cx, cy, poly)
+        inside[m] = hit
+    share = (pd.Series(inside).groupby(X.track.to_numpy()).mean()
+             .reindex(T.index).fillna(0.0).to_numpy(np.float64))
+    reason = np.full(len(T), "", dtype=object)
+    reason[share >= float(pf.exclude_share)] = "excluded_zone"
+    mbp = vars(pf.min_box_px) if isinstance(pf.min_box_px, SimpleNamespace) else pf.min_box_px
+    limit = T.camera.map(lambda c: float(_per_camera(mbp, c, 0) or 0)).to_numpy()
+    small = (reason == "") & (T.size_median.to_numpy(np.float64) < limit)
+    reason[small] = "too_small"
+    return reason, share
+
+
+def pen_filter_stats(T: pd.DataFrame, X: pd.DataFrame) -> dict:
+    secs = pd.Series(1, index=X.track.to_numpy()).groupby(level=0).size().reindex(T.index).fillna(0)
+    out = {}
+    for cam, g in T.groupby("camera"):
+        s = secs.loc[g.index]
+        out[cam] = {"tracks": int(len(g)), "track_seconds": int(s.sum())}
+        for r in ("excluded_zone", "too_small"):
+            m = (g.pen == r).to_numpy()
+            out[cam][r] = {"tracks": int(m.sum()),
+                           "track_seconds_share": round(float(s[m].sum() / max(s.sum(), 1)), 4)}
+        part = (g.zone_share > 0.05) & (g.pen != "excluded_zone")
+        out[cam]["partly_in_zone_kept"] = int(part.sum())
+    return out
+
 
 def stitch_candidates(T: pd.DataFrame, emb, s) -> pd.DataFrame:
     rows = []
@@ -575,6 +644,8 @@ def label_table(rows: list[dict], T: pd.DataFrame, gl, s) -> pd.DataFrame:
       anchor            used as an anchor
       held_out          kept for the test (never an anchor)
       track_not_loaded  the session is not in this run
+      excluded          the pen filter set the track aside (exclusion zone or tiny box):
+                        a label here means the zone or the size limit is wrong
       noise             the track's chain is flagged as noise
       off_group         the cow is not in the group that day (a typo?)"""
     import identity_labels as il
@@ -612,6 +683,9 @@ def label_table(rows: list[dict], T: pd.DataFrame, gl, s) -> pd.DataFrame:
         L.loc[ok, "t_label"] = tr.t_start.to_numpy() + frac * (tr.t_end - tr.t_start).to_numpy()
         L.loc[ok & L.track.map(lambda k: bool(T.noise.iat[int(k)]) if pd.notna(k) else False),
               "status"] = "noise"
+        if "pen" in T:
+            L.loc[ok & L.track.map(lambda k: T.pen.iat[int(k)] != "" if pd.notna(k) else False),
+                  "status"] = "excluded"
     if gl is not None:
         for i in L.index[L.status == "anchor"]:
             if gl.check(int(L.at[i, "cow_id"]), [day_of(L.at[i, "t_label"])])["status"] == "off_list":
@@ -1591,10 +1665,12 @@ def _write_chains(ch: pd.DataFrame, path: Path) -> None:
     pq.write_table(pa.table(cols), path, compression="zstd")
 
 
-def run(sessions, settings_path: Path, out_root: Path, identities: dict | None = None) -> Path:
+def run(sessions, settings_path: Path, out_root: Path, identities: dict | None = None,
+        use_pen_filter: bool = True) -> Path:
     """identities: None → part 1 only; else {"labels", "group_list", "collar_dir",
     "no_collar", "holdout_by"} — where to read the hand labels, group lists and
-    collar data (None = Drive), and an override of labels.holdout_by."""
+    collar data (None = Drive), and an override of labels.holdout_by.
+    use_pen_filter: False keeps every track (--no-pen-filter)."""
     S, raw = load_settings(settings_path)
     if identities and identities.get("holdout_by"):
         S.labels.holdout_by = raw["labels"]["holdout_by"] = identities["holdout_by"]
@@ -1607,12 +1683,27 @@ def run(sessions, settings_path: Path, out_root: Path, identities: dict | None =
     log(f"{len(sessions)} sessions, {len(T):,} raw tracks, {len(X):,} track-seconds")
 
     t0 = time.time()
-    C = choose_links(stitch_candidates(T, emb, S.stitching), T, S.stitching)
+    if use_pen_filter:
+        T["pen"], T["zone_share"] = pen_filter(T, X, S.pen_filter)
+    else:
+        T["pen"], T["zone_share"] = "", 0.0
+    pen_stats = pen_filter_stats(T, X)
+    timings["pen_filter_s"] = round(time.time() - t0, 1)
+    log("pen filter" + ("" if use_pen_filter else " OFF") + ": " + "; ".join(
+        f"{cam} {v['excluded_zone']['tracks']:,} in zone ({v['excluded_zone']['track_seconds_share']:.1%} "
+        f"of track-s), {v['too_small']['tracks']:,} too small" for cam, v in pen_stats.items()))
+
+    t0 = time.time()
+    C = choose_links(stitch_candidates(T[T.pen == ""], emb, S.stitching), T, S.stitching)
     T["chain"], T["chain_pos"] = build_chains(T, C)
     timings["stitch_s"] = round(time.time() - t0, 1)
 
     t0 = time.time()
     ch = chain_table(T, emb, X, S.noise_filter)
+    # set-aside tracks are never stitched, so each is a chain of its own
+    ch["excluded"] = (T.pen != "").groupby(T.chain).all().reindex(ch.index).fillna(False).astype(bool)
+    ch["noise_only"] = ch.noise & ~ch.excluded
+    ch["noise"] = ch.noise | ch.excluded
     T["noise"] = ch.noise.reindex(T.chain).to_numpy()
     timings["chains_s"] = round(time.time() - t0, 1)
 
@@ -1647,9 +1738,13 @@ def run(sessions, settings_path: Path, out_root: Path, identities: dict | None =
     if identities and identities.get("holdout_by"):
         with open(out / "identity.yaml", "a", encoding="utf-8") as f:
             f.write(f"\n# this run: --holdout-by {identities['holdout_by']}\n")
+    if not use_pen_filter:
+        with open(out / "identity.yaml", "a", encoding="utf-8") as f:
+            f.write("\n# this run: --no-pen-filter (pen_filter not applied)\n")
 
     T[["key", "session_id", "temp_id", "camera", "t_start", "t_end", "duration_s", "n_rows",
-       "eff_frames", "chain", "chain_pos", "noise"]].to_parquet(out / "tracks.parquet", index=False)
+       "eff_frames", "size_median", "chain", "chain_pos", "noise", "pen", "zone_share"]] \
+        .to_parquet(out / "tracks.parquet", index=False)
 
     part2 = None
     if identities is not None:
@@ -1709,11 +1804,16 @@ def run(sessions, settings_path: Path, out_root: Path, identities: dict | None =
             "track_seconds": int(len(X)),
             "stitch_links": int(len(linked)),
             "chains": int(len(ch)),
-            "noise_chains": int(ch.noise.sum()),
-            "noise_track_seconds_share": round(float(1 - len(secs_live) / max(len(X), 1)), 4),
+            "excluded_tracks": int((T.pen != "").sum()),
+            "excluded_track_seconds_share": round(float(
+                (T.pen.to_numpy()[X.track.to_numpy()] != "").mean()) if len(X) else 0.0, 4),
+            "noise_chains": int(ch.noise_only.sum()),
+            "noise_track_seconds_share": round(float(1 - len(secs_live) / max(len(X), 1)) - (float(
+                (T.pen.to_numpy()[X.track.to_numpy()] != "").mean()) if len(X) else 0.0), 4),
             "chains_kept": int(len(live)),
             "raw_tracks_per_kept_chain": round(float((~T.noise).sum() / max(len(live), 1)), 3),
         },
+        "pen_filter": {"on": bool(use_pen_filter), "by_camera": pen_stats},
         "stitching": {f"{t}/{d}": int(n) for (t, d), n in dec.items()},
         "chains": {
             "duration_s": _q(dur), "n_tracks": _q(live.n_tracks),
@@ -1736,7 +1836,8 @@ def run(sessions, settings_path: Path, out_root: Path, identities: dict | None =
     (out / "run.json").write_text(json.dumps(info, indent=2, ensure_ascii=False, default=str))
     f = info["funnel"]
     log(f"stitched {f['raw_tracks']:,} raw tracks into {f['chains']:,} chains "
-        f"({f['stitch_links']:,} links); {f['noise_chains']:,} noise chains "
+        f"({f['stitch_links']:,} links); {f['excluded_tracks']:,} tracks set aside by the pen filter, "
+        f"{f['noise_chains']:,} noise chains "
         f"({f['noise_track_seconds_share']:.1%} of track-seconds) → {f['chains_kept']:,} chains kept")
     log(f"track-seconds in chains ≥ 10 min: {info['chains']['track_seconds_in_chains_ge_10min']:.1%}, "
         f"≥ 1 h: {info['chains']['track_seconds_in_chains_ge_1h']:.1%}")
@@ -1800,6 +1901,8 @@ def main() -> int:
                     help="collar CSVs (behavior_data_*.csv / kinetic_data_*.csv) from a local folder "
                          "(default: Drive, via drive_manager's day cache)")
     ap.add_argument("--no-collar", action="store_true", help="skip collar matching")
+    ap.add_argument("--no-pen-filter", action="store_true",
+                    help="keep tracks in the exclusion zones and tiny boxes (to compare)")
     ap.add_argument("--holdout-by", choices=["track", "cow"], default=None,
                     help="held-out labels by track or by whole cow (overrides labels.holdout_by)")
     args = ap.parse_args()
@@ -1815,7 +1918,7 @@ def main() -> int:
     ident = None if args.stitch_only else {"labels": args.labels, "group_list": args.group_list,
                                            "collar_dir": args.collar_dir, "no_collar": args.no_collar,
                                            "holdout_by": args.holdout_by}
-    out = run(sessions, Path(args.settings), Path(args.out), ident)
+    out = run(sessions, Path(args.settings), Path(args.out), ident, use_pen_filter=not args.no_pen_filter)
     if args.upload:
         upload_run(out)
     return 0
