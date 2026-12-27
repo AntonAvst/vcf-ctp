@@ -305,6 +305,7 @@ Predicts, from data that ends h hours before a calving (24 to 1), the risk that 
 | `train_calving_model.py` | 10-fold cross-validation × 3 repeats × 5 seeds, variants A1–A10 → out-of-fold predictions |
 | `baselines_calving.py` | B0–B3: outcome rate, logistic regression, gradient boosting, refitted per cutoff |
 | `evaluate_calving_model.py` | tables, bootstrap intervals, figures, `summary.md`; `--compare` an earlier run |
+| `record_only_model.py` | assisted and twin risk from the herd record alone, on every calving in the ledger → `runs/record_only/` |
 | `model_common.py` | settings, folds, scaling, run folders |
 
 ```
@@ -316,6 +317,8 @@ python3 train_calving_model.py --run first        # adds A6 and A7, the slow one
 python3 evaluate_calving_model.py --run first
 # after a new solve run + timeline: rebuild the windows, then the same commands with a new --run name, and
 python3 evaluate_calving_model.py --run second --compare first
+# separate from the runs above: needs only the ledger, under a minute
+python3 record_only_model.py
 ```
 
 **In Google Colab:** `scripts/model/train_on_colab.ipynb` runs all of the above, from the collar exports to the figures, without rclone: it mounts Drive, clones this repo and keeps every result in `vcf_ctp_data/model/` ([open it](https://colab.research.google.com/github/AntonAvst/vcf-ctp/blob/main/scripts/model/train_on_colab.ipynb)). After a disconnect, Run all continues where it stopped. Each run there keeps its own copy of its windows file, so a new timeline only needs a new `RUN` name. For vision, the solve run's folder on Drive (`identity/runs/<run>/`) must hold `timeline/cow_timeline.parquet` and `run.json`; without a timeline there, the notebook uses `vcf_ctp_data/model/calving_windows.npz` if it is newer than the collar grid.
@@ -329,7 +332,7 @@ Evaluate a run before rebuilding the windows: a run is tied to the windows file 
 - **Why not the transformer** — on made-up calvings (120 for training, 9 positives, a planted rise in one collar measure over the last 8 h; 300 new calvings for testing) its AUROC 2 h before calving was 0.47 with a perfect score on its training calvings. The summary network got 0.66–0.80 over four such tests.
 - **Risks** — positives are weighted up to 10× in the loss and labels are smoothed; both are undone exactly (`undo_weighting`), so the output is a risk that can be scored with Brier.
 - **One model for all cutoffs** — it is never told h. The baselines are refitted at each cutoff, which is easier.
-- **Reading the AUROCs** — with 9 positives among 120, a model with no signal at all lands anywhere from 0.29 to 0.71 (5th–95th percentile, 60 simulated runs of this cross-validation).
+- **Reading the AUROCs** — with 9 positives among 120, a model with no signal at all lands anywhere from 0.29 to 0.71 (5th–95th percentile, 60 simulated runs of this cross-validation, ranked across folds). `auroc` compares calvings of the same fold only, because ranking across folds favours calvings held out with fewer positives and pushes AUROC down when positives are few: with random inputs it averages 0.485 across folds and 0.51 within them (5th–95th percentile 0.25–0.71, 200 simulated runs of the logistic regression). `metrics.csv` keeps the figure across folds as `auroc_pooled`.
 - **Time** — A1–A5 and A8–A10: a few minutes on 2 CPU cores. A6 and A7: roughly 3 h each on 4 cores.
 - **Memory** — about 2–3 GB per training process.
 

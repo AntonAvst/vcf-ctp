@@ -8,6 +8,11 @@ bootstrap intervals over calvings; every model is resampled with the same draws,
 so differences between two models are paired. They cover the sampling of
 calvings, not the retraining of the models.
 
+AUROC compares calvings of the same fold only. Each fold's model has its own base
+risk, which is lower when more of the positives are held out, so ranking calvings
+across folds pushes AUROC below its true value when positives are few. metrics.csv
+keeps that older figure as auroc_pooled. The other metrics use all folds together.
+
 Output: <run>/eval/
   metrics.csv        per model, outcome and cutoff: AUROC (interval), average precision,
                      Brier score, sensitivity at 80% specificity
@@ -89,17 +94,22 @@ class Preds:
         return v in self.score and m in self.h and np.isfinite(self.at(v, h, 0)).any()
 
 
-def auroc(s: np.ndarray, y: np.ndarray, W: np.ndarray) -> np.ndarray:
+def auroc(s: np.ndarray, y: np.ndarray, W: np.ndarray, folds: np.ndarray | None = None) -> np.ndarray:
     """AUROC of scores [repeats, n] for each row of weights W [B, n] (how often a
-    calving was drawn), averaged over repeats."""
+    calving was drawn), averaged over repeats. With folds [repeats, n], only pairs
+    of calvings from the same fold count."""
     out = []
-    for x in s:
+    for r, x in enumerate(s):
         ok = np.isfinite(x)
         p, q = ok & (y == 1), ok & (y == 0)
         S = (x[p][:, None] > x[q][None]) + 0.5 * (x[p][:, None] == x[q][None])
         a, b = W[:, p], W[:, q]
         with np.errstate(invalid="ignore", divide="ignore"):
-            out.append(((a @ S) * b).sum(1) / (a.sum(1) * b.sum(1)))
+            if folds is None:
+                out.append(((a @ S) * b).sum(1) / (a.sum(1) * b.sum(1)))
+            else:
+                same = (folds[r][p][:, None] == folds[r][q][None]).astype(float)
+                out.append(((a @ (S * same)) * b).sum(1) / ((a @ same) * b).sum(1))
     return np.mean(out, 0)
 
 
@@ -135,12 +145,13 @@ def metrics(P: Preds, y, W, cfg) -> pd.DataFrame:
                 if not 0 < t[ok].sum() < ok.sum():
                     continue
                 rate_only = v == "B0"       # one constant per fold: ranking means nothing
-                lo, hi = (np.nan, np.nan) if rate_only else ci(auroc(s, t, W))
+                lo, hi = (np.nan, np.nan) if rate_only else ci(auroc(s, t, W, P.fold[v]))
                 rows.append({
                     "variant": v, "outcome": head, "cutoff_h": h,
                     "flagged": h in cfg["cutoffs"]["flagged_h"], "n": int(ok.sum()),
                     "positives": int(t[ok].sum()), "prevalence": t[ok].mean(),
-                    "auroc": np.nan if rate_only else auroc(s, t, one)[0], "auroc_lo": lo, "auroc_hi": hi,
+                    "auroc": np.nan if rate_only else auroc(s, t, one, P.fold[v])[0], "auroc_lo": lo, "auroc_hi": hi,
+                    "auroc_pooled": np.nan if rate_only else auroc(s, t, one)[0],
                     "avg_precision": t[ok].mean() if rate_only else np.mean([avg_precision(x, t) for x in s]),
                     "brier": np.nanmean((np.clip(s, 0, 1) - t) ** 2),
                     "sensitivity": np.nan if rate_only else
@@ -156,7 +167,7 @@ def differences(P: Preds, y, W, cfg) -> pd.DataFrame:
                 continue
             for j, head in enumerate(HEADS):
                 sa, sb = P.at(a, h, j), P.at(b, h, j)
-                f = lambda w: auroc(sa, y[:, j], w) - auroc(sb, y[:, j], w)
+                f = lambda w: auroc(sa, y[:, j], w, P.fold[a]) - auroc(sb, y[:, j], w, P.fold[b])
                 lo, hi = ci(f(W))
                 rows.append({"model": a, "against": b, "outcome": head, "cutoff_h": h,
                              "auroc_difference": f(one)[0], "lo": lo, "hi": hi})
@@ -498,7 +509,7 @@ def main() -> int:
             f"Windows file {info['inputs']['windows']['sha256']}, vision from "
             f"{(info.get('windows_meta') or {}).get('timeline') or 'no timeline'}, code {info.get('git_commit')}.", "",
             "With this few positives the intervals are wide; read a difference between two models only "
-            "from differences.csv, where it is paired.", ""]
+            "from differences.csv, where it is paired. AUROC compares calvings of the same fold.", ""]
     for head in HEADS:
         g = show[show.outcome == head]
         text += [f"## {head.capitalize()}", "", md_table(g[["variant", "cutoff_h", "n", "positives", "auroc",
@@ -511,13 +522,18 @@ def main() -> int:
     if args.compare:
         old = find_run(here, args.compare)
         O = pd.read_csv(old / "eval" / "metrics.csv")
-        J = M.merge(O, on=["variant", "outcome", "cutoff_h"], suffixes=("", "_old"))
+        N, note = M, []
+        if "auroc_pooled" not in O:               # evaluated before AUROC was scored within folds
+            N = M.assign(auroc=M.auroc_pooled)
+            note = [f"Run {old.name} was evaluated before AUROC was scored within folds, so both runs' AUROC here "
+                    "is the pooled one, usually lower than in the tables above.", ""]
+        J = N.merge(O, on=["variant", "outcome", "cutoff_h"], suffixes=("", "_old"))
         J["auroc_change"] = J.auroc - J.auroc_old
         J["brier_change"] = J.brier - J.brier_old
         J = J[["variant", "outcome", "cutoff_h", "n_old", "n", "auroc_old", "auroc", "auroc_change",
                "brier_old", "brier", "brier_change"]]
         J.to_csv(out / f"compare_{old.name}.csv", index=False, float_format="%.5g")
-        text += [f"## Against run {old.name}", "", md_table(J[J.cutoff_h.isin([24, 6, 2]) & J.variant.isin(["A3", "A4"])]), ""]
+        text += [f"## Against run {old.name}", "", *note, md_table(J[J.cutoff_h.isin([24, 6, 2]) & J.variant.isin(["A3", "A4"])]), ""]
     (out / "summary.md").write_text("\n".join(text), encoding="utf-8")
     log(f"wrote {out}")
     return 0
