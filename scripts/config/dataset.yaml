@@ -1,0 +1,33 @@
+# Settings of the training-window dataset (scripts/model/collar_features.py and
+# build_training_windows.py). Window length, collar offset and the kinetic gap
+# limit come from identity.yaml → timeline, so the dataset and the cow timeline
+# always use the same grid.
+
+periods:                        # collar exports to use, both days inclusive. A calving belongs to
+  jul: [2026-07-11, 2026-07-30] #   the period its calving time falls in; the name is stored with it
+  aut: [2026-09-01, 2026-10-21]
+
+context_days: 3                 # what the model sees: the 72 h that end at the cutoff
+baseline_days: 4                # the cow's own normal: the days just before that (days 4–7)
+max_cutoff_h: 24                # longest time before calving that can be asked for. Stored per
+                                #   calving: max_cutoff_h + context_days + baseline_days
+min_context_h: 24               # a cutoff counts only with at least this much collar data in the 72 h
+min_baseline_h: 24              # less than this before the 72 h: change is taken against all collars
+
+min_kin_cover: 0.5              # kinetic counts of a window are used (scaled up to the whole window)
+                                #   if readings cover at least this share of it, else empty
+reset_min_s: 30                 # a counter that went down between readings at least this far apart is
+                                #   a reset: the windows it touches are empty. Closer pairs are
+                                #   readings stored out of order (17 Jun: 8 of 6,469 pairs) and harmless
+slot_smooth_min: 65             # the cow's normal for a time of day: mean over this many minutes around
+                                #   it (odd number of windows), as 4 days give only 4 values per window
+spread_floor: 0.1               # smallest spread, as a share of the all-collar spread of the measure
+herd_min_cows: 20               # all-collar median of a window needs at least this many collars
+clip: 10                        # scaled values are cut at ± this
+
+vision_columns: [vis_s, lying_share, lie_downs, stand_ups, move_rate, id_conf]   # from the cow timeline
+vision_planned: [tail_raised_frac, tail_angle_p90, back_arch, head_to_flank_frac,
+                 lying_extended_frac, nn_dist_bl, kp_conf]    # used as soon as the timeline has them
+video_min_share: 0.5            # "video recorded": some camera filmed at least this share of the window
+
+report_cutoffs_h: [1, 2, 4, 6, 12, 24]        # coverage table in calvings.csv

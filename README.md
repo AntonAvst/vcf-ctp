@@ -272,6 +272,24 @@ python3 build_cow_timeline.py --sensor-only --from 2026-09-01 --to 2026-10-21
 
 Window length, 22 Dec run of 12 Jul: named stretches last a median 4.5 min (gaps ≤ 1 min merged); of the cow-windows with video, 71% are at least half filled at 5 min, 52% at 15 min, so 5 min is the default. Lie-down runs: a 10 s minimum gives 2.8 lie-downs per hour seen (posture flicker), 60 s gives 0.56, close to a cow's 10–14 lying bouts a day. Test on 4 of its sessions with collar CSVs moved onto 11–13 Jul: daily kinetic sums and behaviour means match a direct calculation, and totals are equal at 5 and 15 min; under 2 s for 3 days.
 
+### `model/collar_features.py` + `model/build_training_windows.py` — the training-window dataset
+
+One record per calving for the calving-type model, aligned to the calving time. Settings: `config/dataset.yaml` (periods, history, thresholds); window length, collar offset and the kinetic gap limit come from `identity.yaml timeline`.
+
+- **`collar_features.py`** runs `build_cow_timeline.py`'s sensor functions over every collar in the exports (`collar_grid.parquet`), with all-collar statistics next to it (`collar_grid.npz`; no labels used). The dataset reads collars from here and not from the cow timeline, because the timeline has rows only on days a cow is on the group 8 list: 97 of the 120 calvings are off the list on calving day. Differences from the timeline's columns: kinetic counts are scaled to a full window when readings cover at least half of it and left empty below that, and windows touched by a counter reset are empty.
+- **`build_training_windows.py`** writes `calving_windows.npz`: per calving, 8 days of windows ending at the calving time (rounded down to 5 min), the herd record, the vision columns of the cow timeline, and the labels (assisted = קשה, twin = 2 or more calves). 8 days hold any cutoff up to 24 h: 72 h of input and the 4 days before it for the cow's own normal. `calvings.csv` lists every calving in the periods with what it has at each cutoff, or why it is left out.
+- **Cutoffs**: `load_windows().get_batch(idx, h_min)` returns what was known `h_min` minutes before each calving. Kinetic counts whose closing reading comes after the cutoff are emptied. Pregnant and dry days are whole days on the cutoff's date, since gestation − h/24 would give the model h in its fraction.
+- **Collar inputs** (18 per window, `collar_channels`, shared with the pretraining through `load_grid().get_batch`): 7 levels (all-collar median and IQR; kinetic as log(1 + x)); 7 changes against the cow's mean for that time of day (± 30 min, over days 4–7 before the cutoff) ÷ her spread, or against all collars when she has under 24 h of history; share of the measures present; time of day (sine, cosine); a no-history flag. Missing values stay NaN.
+- **Vision**: `vision_state` per window: 0 no video, 1 video but the cow not named, 2 named. Columns in `dataset.yaml vision_planned` are used as soon as the timeline has them. "Video" comes from the session times in the solve run's `run.json`.
+
+```
+python3 model/collar_features.py                                     # once per set of collar exports
+python3 model/build_training_windows.py --ledger LEDGER.xlsx         # after every new solve run + timeline
+python3 model/build_training_windows.py --ledger LEDGER.xlsx --no-vision
+```
+
+Tested 27 Dec on made-up collar data for the real ledger's 120 calvings: inputs equal a separate calculation from only the raw readings up to the cutoff, and both `get_batch` functions agree. The file format was checked on the 17 Jun export (928 collars).
+
 ### `identity_metrics.py` — thesis numbers and figures for a solve run
 
 Reads one run folder only (no summaries, no collars), so it takes seconds; `RUN` is a run id under `~/thesis_workspace/identity/runs/` or a folder (default: the newest); `--from-drive` copies the run from Drive first (without `chains.parquet`), `--upload` puts `metrics/` back next to it.
@@ -289,6 +307,48 @@ python3 identity_metrics.py RUN_NEW --compare 20261223_231557_23f049
 ```
 
 12 Jul results (run 20261223_231557_23f049: all 11 sessions, pen filter at 0.95, collars; 653 anchor labels, 160 held out by track, 30 cows). **Held out**: 38 right, 6 wrong, 116 not named: precision 86% (95% interval 73–94%; 76–96% by cow), coverage 28% (21–35%). Names carry only a short way: the 45 held-out tracks 1–5 min from a label of the same cow are named 27% of the time and always right, at 5–30 min 35% (84% right), at 30 min–2 h 22% (67% right), beyond 2 h never. Dropping names below confidence 0.8 gives 90% precision at 24% coverage. **Links** (122 with both ends labelled): wrong on stitch_short 3 of 29 when not crowded, 10 of 31 crowded; stitch_still 1 of 15 and 2 of 9; reconnect 4 of 13 and 4 of 25. Crowded links are where the tracker swaps cows, and the spread already stops at them. On the links it follows, the measured weights are short 0.87 (interval 0.74–0.96, a little below the set 0.97), still 0.88 (set 0.93) and reconnect 0.67 (set 0.75). Lowering the stitch weights to 0.85 changes no held-out name, because spread paths are short. 19 of 98 chains with ≥ 2 labelled units mix cows. Of the 8 wrong reconnect links, 4 jump more than 2 box sizes; none of the 30 right ones do. `--what-if reconnect_max_dist=2` removes 1 of the 6 wrong held-out names and no right one, and costs under 0.1 percentage point of named track-time. **Decision (27 Dec)**: the solve now drops reconnect links longer than 2 box sizes (`propagation.reconnect_max_dist: 2.0`); the link weights stay as they are. The rule was chosen on the same 38 labelled links it was tested on, so the next solve run's metrics are its first independent check.
+
+### `pipeline_metrics.py` — every thesis figure and table on the vision pipeline
+
+One run makes 10 figures and 2 tables, each from whatever input is there, and says what is missing for the rest, so it can be re-run as videos finish. It reads only small files: each session's `track_summary.parquet` + `session_summary.json`, the `processing_log*.csv` files, the names of the videos and collar files on Drive, and one identity solve run. It replaces `pipeline_check.py all` + `metrics_export.py` for the thesis metrics: those read the old shared database, which has none of the batch's sessions.
+
+| Item | Shows | Needs |
+|---|---|---|
+| `fig01_coverage` | hours tracked, not tracked and missing from the file, camera × day; collar days | `--sync` |
+| `fig02_pose_keypoints` | share of keypoints within 10% of box size (√(w·h)), day vs night; a missed cow counts as wrong | `--pose-data data.yaml` once (test split, else val) |
+| `fig03_posture_confusion` | lying / standing against ~100 images judged by eye | `--posture-sample`, then the labels file |
+| `fig04_track_length` | share of raw tracks, and of track-time, in tracks at least that long, per camera | `--sync` |
+| `fig05_tracks_by_hour` | new raw tracks per cow-hour in view, by hour of day | `--sync` |
+| `fig06_funnel` | pieces and track-hours after each solve step | a solve run |
+| `fig07_stitching_gain` | track-time in long tracks before / after stitching, same tracks | a solve run |
+| `fig08_identity` | precision by name source on held-out labels; track-time named by source | a solve run with labels |
+| `fig09_name_reach` | held-out result by time to the nearest label of the same cow | a solve run with labels |
+| `fig10_link_errors` | wrong-link rate by type, crowded or not | a solve run with labels |
+| `table1_models` | mAP of boxes, masks and keypoints: the scores stored in `best.pt` at training, or re-measured with `--det-data` / `--pose-data` | model files |
+| `table2_processing` | videos, hours, speed per machine, failures, missing video time; `--compare RUN_B` adds how many units two solve runs agree on | `--sync` |
+
+- Output `~/thesis_workspace/metrics/` (`--out`): `figures/` (PDF for the thesis, PNG preview), `data/` (the numbers behind each figure), `tables/`, `captions.md` (a draft caption per figure with this run's numbers), `metrics.json`. `--only 4,5,t2` remakes some and keeps the rest. `--upload` copies it to Drive `metrics/pipeline/`.
+- Figures 8–10 use `identity_metrics.py`'s own functions, so both scripts always give the same numbers.
+- **Posture check:** `--posture-sample --videos DIR` picks 100 cows from tracked videos on this machine (half called lying, half standing, one per track, ≥ 40 px) and writes `posture_check.html`. It does not show the pipeline's answer. Press S / L / X, save `posture_labels.csv` into the metrics folder, run again.
+- **Clock problem (found 27 Dec):** a frame's time is start + frame / fps, but 32 of 103 tracked videos hold over 1 min less than the span in their name, camera 38 worst (up to 99 min, 12 Jul 00:00–10:46). Its stored day/night switches come too early by about the missing time, so the frames were lost during the file, not only at its end. Figure 5 spreads such files evenly over their named span (`--clock stored` turns that off). The solve, the collar matching and the timeline still use the stored times.
+- Clips under 1 min are counted in table 2 and left out of the figures. `_17_S20260716…` had lost its camera name (it is camera 38): the logs keep the old name, and the `RENAMED` table matches it with the new one, before and after `rename_session.py` is run.
+
+```
+python3 pipeline_metrics.py --sync
+python3 pipeline_metrics.py --run 20261223_231557_23f049 --only 6,7,8,9,10
+python3 pipeline_metrics.py --pose-data ~/datasets/cow-pose-estimation-2/data.yaml
+python3 pipeline_metrics.py --posture-sample --videos ~/thesis_workspace
+```
+
+### `rename_session.py` — a tracked video whose name lost its camera
+
+The recorder wrote one video without a camera name (`_17_S20260716000001_E20260716093628.mp4`, camera 38), so its session has camera `_17` and the solve gives it no pen filter and no camera 38 zones. Renaming the file alone does not help: the session id and camera are stored inside `tracks.db`, the parquet files and the summary, and `batch_runner.py` would track the video again under its new name. The script writes corrected copies of the session's files, uploads and checks them, adds the done marker, renames the video, and moves the old outputs to `renamed_backup/` on Drive. Nothing is deleted, and an interrupted run can be started again. Without `--apply` it only shows the plan. It can run while `batch_runner.py` is working; only the last step, the machine's own `state.json`, then waits for a later run with `--local-only`.
+
+```
+python3 rename_session.py _17_S20260716000001_E20260716093628.mp4 --camera cam38            # plan
+python3 rename_session.py _17_S20260716000001_E20260716093628.mp4 --camera cam38 --apply
+python3 rename_session.py _17_S20260716000001_E20260716093628.mp4 --camera cam38 --apply --local-only   # on each other machine
+```
 
 ### `organize_videos.py` — unpack the zips into dated folders of loose videos
 
@@ -1031,6 +1091,8 @@ raw_data/videos/                            # LOCAL ONLY — never synced
   - [x] Stitching error rate — measured from the hand labels in `identity_metrics.py` (replaces checking `audit_stitches.csv` by eye)
   - [x] `build_cow_timeline.py` — cow × window timeline with `modality_mask` for the model (feature registry; vision features from the summaries only — keypoint geometry would need new summaries)
   - [x] `identity_metrics.py` — held-out test, link error rates, what-if settings, thesis figures
+  - [x] `pipeline_metrics.py` — thesis figures and tables on every pipeline stage
+  - [ ] Fix the clock of videos holding fewer frames than their named span (camera 38, up to 99 min)
   - [x] `display_tracks.py` reads per-session `tracks.db`; [ ] `assign_identity.py`, `pipeline_check.py` still read the canonical DB
 - [ ] Scale the frame-count thresholds for `sampling.save_every: 3` (`noise_filter.min_detections`, `gallery.min_embeds`, `cosine_resolver.min_embeds`, `vision.min_slot_frames`, `robust_mean.min_frames_for_trim`, `id_switch.min_frames`, `timeline.embed_mean_min_frames`) — still their save_every-1 values, so each now requires 3× the time; `pipeline_check selfcheck` prints them in seconds. Or convert them to seconds in params so they follow save_every.
 
