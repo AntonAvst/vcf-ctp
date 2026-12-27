@@ -262,13 +262,15 @@ One row per group cow (`group_list.py`) per window (`identity.yaml timeline.wind
 - **`modality_mask`** — 1 sensor_ok (≥ 1 behaviour sample or kinetic cover ≥ 50%), 2 vision_ok (seen ≥ 20% of the window), 4 reid_ok (vision_ok and `id_conf` ≥ 0.85).
 - **Adding a feature**: a function in the `FEATURES` registry (`@feature("vision", "name")`; sources `behavior`, `kinetic`, `vision`) that takes the source's rows with `cow_id` and `win` and returns columns indexed by (cow_id, win), plus its name in `timeline.sensor_features` / `vision_features`. The vision rows carry every `track_seconds` column (box, confidence, quality, night, posture and facing counts) and the unit's camera, key, confidence and source.
 
-Output `<run>/timeline/` (`--out`; `--upload` → Drive next to the run): `cow_timeline.parquet`, `timeline.json` (days, coverage per modality, settings), `identity.yaml`. `--sensor-only` needs no run (e.g. Sep–Oct for the sensor-only baseline); `--window-min 15` to compare window lengths.
+Output `<run>/timeline/` (`--out`): `cow_timeline.parquet`, `timeline.json` (days, coverage per modality, settings), `identity.yaml`. `--sensor-only` needs no run (e.g. Sep–Oct for the sensor-only baseline); `--window-min 15` to compare window lengths.
 
 ```
 python3 build_cow_timeline.py                                  # latest run; its days + every collar day
 python3 build_cow_timeline.py --run 20261223_225839_5be40e --from 2026-07-11 --to 2026-07-30
 python3 build_cow_timeline.py --sensor-only --from 2026-09-01 --to 2026-10-21
 ```
+
+**The timeline on Drive** — one file for all days, `identity/runs/timeline_all_days/timeline/cow_timeline.parquet`. Every build amends it unless `--no-upload` is given: new days are added, days built again are replaced, all other days stay. A day is not replaced if Drive's version was made from more video (over 10% more hours), so solving only 13–14 Jul keeps 12 Jul's names; `--overwrite-days` replaces it anyway. The `run.json` next to it lists each day's solve run and the video times. The folder looks like a solve run and sorts after all run ids, so `build_training_windows.py` and the Colab notebook pick it by themselves. Builds with `--no-sensor` or another window length don't touch it.
 
 Window length, 22 Dec run of 12 Jul: named stretches last a median 4.5 min (gaps ≤ 1 min merged); of the cow-windows with video, 71% are at least half filled at 5 min, 52% at 15 min, so 5 min is the default. Lie-down runs: a 10 s minimum gives 2.8 lie-downs per hour seen (posture flicker), 60 s gives 0.56, close to a cow's 10–14 lying bouts a day. Test on 4 of its sessions with collar CSVs moved onto 11–13 Jul: daily kinetic sums and behaviour means match a direct calculation, and totals are equal at 5 and 15 min; under 2 s for 3 days.
 
@@ -284,11 +286,52 @@ One record per calving for the calving-type model, aligned to the calving time. 
 
 ```
 python3 model/collar_features.py                                     # once per set of collar exports
-python3 model/build_training_windows.py --ledger LEDGER.xlsx         # after every new solve run + timeline
-python3 model/build_training_windows.py --ledger LEDGER.xlsx --no-vision
+python3 model/build_training_windows.py                              # after every new solve run + timeline
+python3 model/build_training_windows.py --no-vision
 ```
 
+**Drive** (`dataset.yaml drive_*_folder`): the ledger is the newest of the farm in `raw_data/calving_ledger/`, or `--ledger` with a local path or a name in that folder. Every output, the collar grid included, is copied to `model/`; unchanged files are skipped, and `--no-upload` turns it off. A machine without the grid, or without the newest run's timeline, pulls them from Drive (the timeline there is the one for all days, `timeline_all_days`, which every `build_cow_timeline.py` amends).
+
 Tested 27 Dec on made-up collar data for the real ledger's 120 calvings: inputs equal a separate calculation from only the raw readings up to the cutoff, and both `get_batch` functions agree. The file format was checked on the 17 Jun export (928 collars).
+
+### `model/` — the calving-type model
+
+Predicts, from data that ends h hours before a calving (24 to 1), the risk that it is assisted and the risk of twins. Settings: `config/model.yaml`, fixed before any real outcome was used. Reads `calving_windows.npz` and `collar_grid.parquet` (above) through `load_windows()` / `load_grid()`.
+
+| File | Does |
+|---|---|
+| `calving_model.py` | the two networks: `SummaryModel` (main) and `TokenModel` |
+| `pretrain_collar.py` | collar encoder of the token network, trained without labels on every collar → `collar_encoder.pt` |
+| `train_calving_model.py` | 10-fold cross-validation × 3 repeats × 5 seeds, variants A1–A10 → out-of-fold predictions |
+| `baselines_calving.py` | B0–B3: outcome rate, logistic regression, gradient boosting, refitted per cutoff |
+| `evaluate_calving_model.py` | tables, bootstrap intervals, figures, `summary.md`; `--compare` an earlier run |
+| `model_common.py` | settings, folds, scaling, run folders |
+
+```
+# from scripts/model/, after collar_features.py and build_training_windows.py
+python3 baselines_calving.py --run first          # minutes
+python3 train_calving_model.py --run first --variants A4 A3 A1 A2 A10 A8 A9
+python3 pretrain_collar.py                        # needed only for A6
+python3 train_calving_model.py --run first        # adds A6 and A7, the slow ones; finished pieces are skipped
+python3 evaluate_calving_model.py --run first
+# after a new solve run + timeline: rebuild the windows, then the same commands with a new --run name, and
+python3 evaluate_calving_model.py --run second --compare first
+```
+
+**In Google Colab:** `scripts/model/train_on_colab.ipynb` runs all of the above, from the collar exports to the figures, without rclone: it mounts Drive, clones this repo and keeps every result in `vcf_ctp_data/model/` ([open it](https://colab.research.google.com/github/AntonAvst/vcf-ctp/blob/main/scripts/model/train_on_colab.ipynb)). After a disconnect, Run all continues where it stopped. Each run there keeps its own copy of its windows file, so a new timeline only needs a new `RUN` name. For vision, the solve run's folder on Drive (`identity/runs/<run>/`) must hold `timeline/cow_timeline.parquet` and `run.json`; without a timeline there, the notebook uses `vcf_ctp_data/model/calving_windows.npz` if it is newer than the collar grid.
+
+A cutoff is used only with at least 24 h of collar data in its 72 h window (`min_collar_hours`) and collar data from the last 3 h before it (`max_collar_gap_h`), for the baselines and the model alike.
+
+Evaluate a run before rebuilding the windows: a run is tied to the windows file it was made from (hash in `run_info.json`, with the timeline and ledger it came from). Runs are in `~/thesis_workspace/model/runs/`.
+
+- **`SummaryModel`** — averages of each collar channel (and vision feature) over the last 1, 3, 6, 12, 24 and 72 h; one small network per input; their outputs are added, so an input a calving doesn't have adds nothing. Trained with a random shift per channel, so it has to use changes over time and not a cow's own level.
+- **`TokenModel`** — the fusion transformer of the first design (hourly tokens, pretrained collar encoder). `main:` in `model.yaml` picks which network is behind A1–A5 and A8–A10; A6 is the other one.
+- **Why not the transformer** — on made-up calvings (120 for training, 9 positives, a planted rise in one collar measure over the last 8 h; 300 new calvings for testing) its AUROC 2 h before calving was 0.47 with a perfect score on its training calvings. The summary network got 0.66–0.80 over four such tests.
+- **Risks** — positives are weighted up to 10× in the loss and labels are smoothed; both are undone exactly (`undo_weighting`), so the output is a risk that can be scored with Brier.
+- **One model for all cutoffs** — it is never told h. The baselines are refitted at each cutoff, which is easier.
+- **Reading the AUROCs** — with 9 positives among 120, a model with no signal at all lands anywhere from 0.29 to 0.71 (5th–95th percentile, 60 simulated runs of this cross-validation).
+- **Time** — A1–A5 and A8–A10: a few minutes on 2 CPU cores. A6 and A7: roughly 3 h each on 4 cores.
+- **Memory** — about 2–3 GB per training process.
 
 ### `identity_metrics.py` — thesis numbers and figures for a solve run
 
@@ -598,10 +641,10 @@ vision_features/
 
 **Key rule:** Kinetic matching is always the primary confirmation signal. Cosine resolver is secondary (heals switches, handles cross-video). Both run post-hoc, never during inference.
 
-### Stage 3 — Model (dataset builder + CNN-LSTM/GRU) *(planned)*
-**Inputs:** resolved_cow_timeline + calving_ledger + cow_registry  
-**Process:** Build labeled multi-hour windows per calving event → train temporal model  
-**Output:** 4-class probability distribution + risk score + prediction horizon
+### Stage 3 — Model (`scripts/model/`)
+**Inputs:** collar exports, calving ledger, `cow_timeline.parquet` of a solve run  
+**Process:** one record per calving, aligned to the calving time → cross-validated model and baselines  
+**Output:** risk of an assisted calving and of twins at 24, 12, 6, 4, 2 and 1 h before calving, and the 3-class view (no vet class: none in the 2026 ledger)
 
 ---
 
@@ -1091,6 +1134,7 @@ raw_data/videos/                            # LOCAL ONLY — never synced
   - [x] Stitching error rate — measured from the hand labels in `identity_metrics.py` (replaces checking `audit_stitches.csv` by eye)
   - [x] `build_cow_timeline.py` — cow × window timeline with `modality_mask` for the model (feature registry; vision features from the summaries only — keypoint geometry would need new summaries)
   - [x] `identity_metrics.py` — held-out test, link error rates, what-if settings, thesis figures
+  - [ ] Calving-type model: code written and tested on made-up data (`scripts/model/`); run on the real windows, then again after the solve runs on all July days
   - [x] `pipeline_metrics.py` — thesis figures and tables on every pipeline stage
   - [ ] Fix the clock of videos holding fewer frames than their named span (camera 38, up to 99 min)
   - [x] `display_tracks.py` reads per-session `tracks.db`; [ ] `assign_identity.py`, `pipeline_check.py` still read the canonical DB

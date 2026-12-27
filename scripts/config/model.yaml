@@ -1,0 +1,86 @@
+# model.yaml: every fixed setting of the calving-type model (scripts/model/).
+#
+# Set before any outcome is looked at and not tuned afterwards: 9 assisted and 9
+# twin calvings are too few to tune on. Every run copies this file into its run
+# folder, so each result records the settings that made it.
+
+paths:
+  work: ~/thesis_workspace/model            # runs/, encoders and inputs live here
+  windows: ~/thesis_workspace/model/calving_windows.npz      # build_training_windows.py
+  collar_grid: ~/thesis_workspace/model/collar_grid.parquet  # collar_features.py
+  encoder: ~/thesis_workspace/model/collar_encoder.pt        # pretrain_collar.py
+
+cutoffs:
+  eval_h: [24, 12, 6, 4, 2, 1]    # hours before calving; 1 h is reported flagged
+  flagged_h: [1]                  # staff may already be with the cow
+  train_h: [2, 24]                # cutoffs drawn at random in training, both ends included
+  train_step_min: 5
+  path_step_min: 15               # risk paths: 24 h to 1 h before calving
+  min_collar_hours: 24            # of the 72 h window; fewer = that cutoff isn't used
+  max_collar_gap_h: 3             # newest collar data older than this = not used either: a stopped
+                                  # collar feed says nothing about the cow, but the model could learn it
+
+main: summary                     # the network behind A1–A5 and A8–A10:
+                                  #   summary  averages over the last 1 to 72 h, one small network per input
+                                  #   token    the fusion transformer over hourly tokens
+                                  # A6 is always the other one; A7 is token without pretraining
+
+summary:                          # chosen on made-up calvings (120 for training, 9 positives), before
+                                  # any real outcome was used: the transformer memorised its training
+                                  # calvings and missed a planted late change; this network found it
+  hours: [1, 3, 6, 12, 24, 72]    # averages over the last this many hours before the cutoff
+  width: 16
+  dropout: 0.3
+  noise_collar: 1.0               # training only, per draw: one random shift per channel for the whole
+                                  #   window (vision too), so the network has to use changes over time
+  noise_herd: 0.5                 # ...and per herd-record value. Both in scaled units
+  epochs: 40
+
+model:                            # the token network; input_clip is used by both
+  width: 32
+  heads: 4
+  layers: 2
+  feedforward: 64
+  dropout_fusion: 0.2
+  dropout_encoder: 0.1
+  input_clip: 5.0                 # scaled inputs are cut to ±this (kinetic counts have long tails)
+
+pretrain:
+  mask_share: 0.40                # 1-hour patches hidden and rebuilt
+  epochs: 50
+  samples_per_epoch: 4096         # random 72 h stretches
+  batch: 64
+  lr: 1.0e-3
+  weight_decay: 0.01
+  holdout_animals: 0.10
+  min_collar_hours: 48            # a stretch needs this many covered hours
+  seed: 7
+
+train:
+  repeats: 3
+  folds: 10
+  seeds: 5
+  epochs: 150                     # token network. Fixed: no validation set at this size, no early stopping
+  draws_per_calving: 8            # per epoch, each with a new cutoff
+  batch: 16
+  lr: 1.0e-3
+  lr_encoder: 3.0e-4              # collar encoder, once unfrozen
+  freeze_epochs: 20               # token network only, as lr_encoder
+  weight_decay: 0.01
+  label_smoothing: 0.05
+  pos_weight_cap: 10.0
+  drop_vision: 0.5                # all vision of a calving, per draw
+  drop_token: 0.15                # collar and vision hours, one by one
+  seed: 350
+
+importance:
+  cutoffs_h: [2, 24]              # remove one hour at a time, for these cutoffs
+
+baselines:
+  logistic_c: 0.1                 # L2 strength (smaller = stronger)
+  boosting: {n_estimators: 100, learning_rate: 0.05, max_depth: 2, subsample: 0.8}
+
+evaluate:
+  bootstrap: 2000
+  specificity: 0.80               # for sensitivity, the 3-class view and the earliest call
+  seed: 11

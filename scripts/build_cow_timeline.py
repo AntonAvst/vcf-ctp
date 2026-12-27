@@ -35,13 +35,25 @@ Output (default <run folder>/timeline/):
   cow_timeline.parquet   cow_id, date, window_start, window_s, modality_mask, features
   timeline.json          inputs, days, counts, coverage per modality, settings used
 
+The one timeline on Drive (identity/runs/timeline_all_days/) is then amended with
+the days just built, so solving a few more days never loses the ones before:
+  a day Drive doesn't have        is added
+  a day Drive has                 is replaced, unless Drive's version was made from
+                                  more video (its solve run covered more of that day)
+  every other day on Drive        stays as it is
+--overwrite-days replaces every day that was built. The folder is laid out like a
+solve run and its name sorts after all of them, so build_training_windows.py and the
+Colab notebook pick it as the newest timeline. Its run.json says which run each day
+comes from and when there was video. Not amended: builds without collar data
+(--no-sensor) or with another window length.
+
 Usage (from scripts/):
     python3 build_cow_timeline.py                           # latest solve run, all its days + collar days
     python3 build_cow_timeline.py --run 20261223_225839_5be40e
     python3 build_cow_timeline.py --from 2026-07-11 --to 2026-07-30
     python3 build_cow_timeline.py --window-min 15           # override identity.yaml
     python3 build_cow_timeline.py --sensor-only --from 2026-09-01 --to 2026-10-21   # no run needed
-    python3 build_cow_timeline.py --upload                  # also copy the output to Drive
+    python3 build_cow_timeline.py --no-upload               # leave the timeline on Drive alone
     # local copies instead of Drive:
     python3 build_cow_timeline.py --collar-dir DIR --group-list FILE
 """
@@ -53,6 +65,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -69,6 +82,7 @@ DEFAULT_SUMMARIES = WORK / "summaries"
 DEFAULT_RUNS = WORK / "runs"
 DEFAULT_CONFIG = SCRIPTS_DIR / "config" / "identity.yaml"
 EPOCH = pd.Timestamp("1970-01-01")
+DRIVE_TIMELINE = "identity/runs/timeline_all_days"    # must sort after the run ids (dates)
 
 DEFAULTS = {
     "window_min": 5,
@@ -467,6 +481,115 @@ def build_day(d: date, cows: list[int], S: dict, collars: Collars | None,
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# The timeline on Drive
+# ─────────────────────────────────────────────────────────────────────────────
+
+def sessions_by_day(run_json: Path | None, days: list[str]) -> dict[str, list[dict]]:
+    """The run's videos per day, cut at midnight. {day: []} for a day without video."""
+    out = {d: [] for d in days}
+    if run_json is None:
+        return out
+    for s in json.loads(run_json.read_text(encoding="utf-8"))["sessions"]:
+        a, b = pd.Timestamp(s["start"]), pd.Timestamp(s["end"])
+        for d in days:
+            lo = pd.Timestamp(d)
+            x, y = max(a, lo), min(b, lo + pd.Timedelta(days=1))
+            if x < y:
+                out[d].append({"session_id": s["session_id"], "camera": s.get("camera"),
+                               "start": x.isoformat(), "end": y.isoformat()})
+    return out
+
+
+def video_hours(sessions: list[dict]) -> float:
+    return sum((pd.Timestamp(s["end"]) - pd.Timestamp(s["start"])).total_seconds()
+               for s in sessions) / 3600
+
+
+def amend_drive(folder: Path, run: Path | None, overwrite: bool = False) -> bool:
+    """Put the days of a built timeline (folder with cow_timeline.parquet, run =
+    its solve run's folder) into the one on Drive. True if Drive is up to date."""
+    import drive_manager as dmod
+    root = f"{dmod.DRIVE_ROOT}/{DRIVE_TIMELINE}"
+    files = ("timeline/cow_timeline.parquet", "run.json")
+
+    def rclone(*args: str) -> str:
+        try:
+            r = subprocess.run(["rclone", *args], capture_output=True, text=True, timeout=1800)
+        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+            raise RuntimeError(str(e)) from e
+        if r.returncode:
+            raise RuntimeError((r.stderr or "").strip()[-300:])
+        return r.stdout
+
+    T = pd.read_parquet(folder / "cow_timeline.parquet")
+    if "beh_n" not in T and "kin_cover" not in T:
+        log("Drive timeline left as it is: this build has no collar data")
+        return False
+    days = sorted(T.date.unique())
+    vids = sessions_by_day(run / "run.json" if run is not None else None, days)
+    built = datetime.fromtimestamp((folder / "cow_timeline.parquet").stat().st_mtime)
+    source = {"run": run.name if run is not None else folder.name,
+              "built": built.isoformat(timespec="seconds")}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "timeline").mkdir()
+            # listing the parent tells "not there yet" from "Drive can't be reached":
+            # a failed read must never end in overwriting what is there
+            there = set(rclone("lsf", "-R", "--files-only", "--include", f"/{Path(DRIVE_TIMELINE).name}/**",
+                               root.rsplit("/", 1)[0]).splitlines())
+            have = [f"{Path(DRIVE_TIMELINE).name}/{f}" in there for f in files]
+            if any(have) and not all(have):
+                raise RuntimeError(f"{root} is incomplete (needs {' and '.join(files)})")
+            old, info = None, {"run_id": Path(DRIVE_TIMELINE).name, "days": {}, "sessions": []}
+            if all(have):
+                for f in files:
+                    rclone("copyto", f"{root}/{f}", str(tmp / f))
+                old = pd.read_parquet(tmp / files[0])
+                info = json.loads((tmp / "run.json").read_text(encoding="utf-8"))
+                if set(old.window_s) != set(T.window_s):
+                    log(f"Drive timeline left as it is: it has windows of {sorted(set(old.window_s))} s, "
+                        f"this build {sorted(set(T.window_s))} s")
+                    return False
+            old_vids = {d: [] for d in info["days"]}
+            for s in info["sessions"]:
+                old_vids[s["start"][:10]].append(s)
+            # 10% slack: a corrected video length must not block a newer solve
+            keep = [d for d in days if d in old_vids and not overwrite
+                    and video_hours(vids[d]) < 0.9 * video_hours(old_vids[d])]
+            put = [d for d in days if d not in keep]
+            added = [d for d in put if d not in old_vids]
+            if keep:
+                log(f"kept Drive's version of {len(keep)} day(s) made from more video: {', '.join(keep)} "
+                    f"(--overwrite-days replaces them)")
+            if not put:
+                log("Drive timeline unchanged")
+                return True
+            new = T[T.date.isin(put)]
+            if old is not None:
+                new = pd.concat([old[~old.date.isin(put)], new], ignore_index=True)
+            new = new.sort_values(["date", "cow_id", "window_start"], ignore_index=True)
+            for d in put:
+                old_vids[d] = vids[d]
+                info["days"][d] = {**source, "video_h": round(video_hours(vids[d]), 2)}
+            info["days"] = dict(sorted(info["days"].items()))
+            info["sessions"] = [s for d in sorted(old_vids) for s in old_vids[d]]
+            info["updated"] = datetime.now().isoformat(timespec="seconds")
+            new.to_parquet(tmp / files[0], index=False, compression="zstd")
+            (tmp / "run.json").write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
+            for f in files:
+                rclone("copyto", "--retries", "5", str(tmp / f), f"{root}/{f}")
+    except RuntimeError as e:
+        log(f"WARNING: the timeline on Drive was not (fully) updated: {e}")
+        log(f"  this build is safe in {folder}; run the same command again to retry")
+        return False
+    filmed = sum(1 for d in info["days"].values() if d["video_h"])
+    log(f"Drive timeline amended: {len(added)} day(s) added, {len(put) - len(added)} replaced; "
+        f"now {len(info['days'])} days, {filmed} with video, {len(new):,} rows → {root}/")
+    return True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Main
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -511,7 +634,9 @@ def main() -> int:
     ap.add_argument("--collar-dir", default=None, metavar="DIR", help="local collar CSVs (default Drive)")
     ap.add_argument("--group-list", default=None, metavar="FILE", help="local group list (default Drive)")
     ap.add_argument("--out", default=None, help="output folder (default <run>/timeline)")
-    ap.add_argument("--upload", action="store_true", help="copy the output folder to Drive")
+    ap.add_argument("--no-upload", action="store_true", help="don't amend the timeline on Drive")
+    ap.add_argument("--overwrite-days", action="store_true",
+                    help="replace the built days on Drive even if they were made from more video")
     args = ap.parse_args()
 
     t_start = time.time()
@@ -589,13 +714,8 @@ def main() -> int:
         f"{info['days']} days — sensor_ok {sr['sensor_ok']:.1%}, vision_ok {sr['vision_ok']:.1%}, "
         f"both {sr['sensor_and_vision']:.1%}")
 
-    if args.upload:
-        import drive_manager as dmod
-        dest = (f"{dmod.DRIVE_ROOT}/identity/runs/{run.name}/timeline" if run is not None
-                else f"{dmod.DRIVE_ROOT}/identity/timelines/{out.name}")
-        r = subprocess.run(["rclone", "copy", str(out), dest], capture_output=True, text=True)
-        log("uploaded to " + dest if r.returncode == 0 else
-            f"WARNING: upload failed: {(r.stderr or '').strip()[-300:]}")
+    if not args.no_upload and not amend_drive(out, run, args.overwrite_days):
+        return 1
     return 0
 
 

@@ -15,9 +15,12 @@ pyarrow
 pyyaml
 tqdm
 
+# The calving-type model (scripts/model/): baselines and figures
+scikit-learn
+matplotlib
+
 # Only for the viewer (display_tracks.py) and analysis scripts — not needed on a
 # machine that only tracks:
 # flask
-# matplotlib
 # pillow
 # pytesseract

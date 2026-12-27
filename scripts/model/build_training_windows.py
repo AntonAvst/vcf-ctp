@@ -18,12 +18,18 @@ Output (default ~/thesis_workspace/model/):
   calving_windows.npz   the dataset; read it with load_windows()
   calvings.csv          every calving in the periods: used or why not, hours of
                         collar data and of named vision in the 72 h per cutoff
+Both, and the collar grid if Drive doesn't have it yet, are then copied to Drive
+(dataset.yaml drive_output_folder).
 
 Usage (from scripts/, after model/collar_features.py):
-    python3 model/build_training_windows.py --ledger gazit_calving_20260101_20261223.xlsx
-        # vision from the newest solve run that has a timeline; re-run after each new one
+    python3 model/build_training_windows.py
+        # the newest ledger in Drive's drive_ledger_folder, vision from the newest solve run
+        # that has a timeline (this machine or Drive); re-run after each new one
+    ... --ledger FILE                                    # a given ledger: a local path, or a
+                                                         #   file name in the Drive folder
     ... --timeline RUN/timeline/cow_timeline.parquet     # a given timeline
     ... --no-vision                                      # herd record + collar only
+    ... --no-upload                                      # keep the output on this machine
     ... --times corrected_times.csv                      # calving times read off the video:
                                                          #   cow_id,calving_dt,corrected_dt
 """
@@ -148,6 +154,47 @@ def load_windows(path=DEFAULT_OUT) -> Windows:
 # Building it
 # ─────────────────────────────────────────────────────────────────────────────
 
+def get_ledger(arg: str | None, farm: str, S: dict) -> Path:
+    """The ledger file: a local path, else from Drive (by name, or the newest of the farm)."""
+    if arg and Path(arg).expanduser().is_file():
+        return Path(arg).expanduser()
+    folder, cache = cf.drive_path(S["drive_ledger_folder"]), cf.WORK / "ledger"
+    ok, out = cf.rclone("lsf", "--files-only", "--format", "tp", "--separator", "|", folder)
+    if not ok:
+        raise SystemExit(f"cannot list {folder}: {out}\nGive a local file with --ledger PATH")
+    files = sorted(x.split("|", 1) for x in out.splitlines() if x.lower().endswith((".xlsx", ".xls", ".csv")))
+    names = [n for _, n in files]
+    if arg:
+        name = Path(arg).name
+        if name not in names:
+            raise SystemExit(f"{arg}: not a local file, and not in {folder} (there: {names})")
+    else:
+        mine = [n for n in names if farm in n.lower()]
+        if not mine:
+            raise SystemExit(f"no {farm} ledger in {folder} (there: {names})")
+        name = mine[-1]                                   # last modified
+    cache.mkdir(parents=True, exist_ok=True)
+    ok, msg = cf.rclone("copyto", f"{folder}/{name}", str(cache / name))
+    if not ok:
+        raise SystemExit(f"cannot download {folder}/{name}: {msg}")
+    log(f"ledger from Drive: {name}")
+    return cache / name
+
+
+def get_grid(path: Path, S: dict) -> Path:
+    """The collar grid; pulled from Drive if this machine doesn't have it."""
+    if all(f.exists() for f in cf.grid_files(path)):
+        return path
+    src = cf.drive_path(S["drive_output_folder"])
+    log(f"no {path.name} here: trying {src}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for f in reversed(cf.grid_files(path)):               # the big one last
+        ok, msg = cf.rclone("copyto", f"{src}/{f.name}", str(f), size=2_000_000_000)
+        if not ok:
+            raise SystemExit(f"no collar grid here or on Drive ({msg}): run model/collar_features.py first")
+    return path
+
+
 def read_ledger(path: Path, farm: str, S: dict, times: str | None) -> pd.DataFrame:
     """The periods' calvings with herd record, labels and a `why_not` column."""
     import calving_ledger_ingest as cli
@@ -209,8 +256,26 @@ def find_timeline(arg: str | None) -> Path | None:
         if not p.exists():
             raise SystemExit(f"{p}: not found")
         return p
-    c = sorted(RUNS.glob("*/timeline/cow_timeline.parquet"))
-    return c[-1] if c else None
+    # run folders are named by date and time, so the last name is the newest run
+    here = {p.parent.parent.name: p for p in RUNS.glob("*/timeline/cow_timeline.parquet")}
+    runs = cf.drive_path("identity/runs")
+    ok, out = cf.rclone("lsf", "-R", "--files-only", "--include", "/*/timeline/cow_timeline.parquet", runs)
+    if not ok:
+        log(f"WARNING: cannot look for newer timelines on Drive: {out}")
+    drive = {x.split("/")[0] for x in out.splitlines()} if ok else set()
+    if not here and not drive:
+        return None
+    run = max(set(here) | drive)
+    if run in here:
+        return here[run]
+    log(f"timeline from Drive: run {run}")
+    dest = cf.WORK / "timelines" / run
+    for f in ("run.json", "timeline/cow_timeline.parquet"):
+        (dest / f).parent.mkdir(parents=True, exist_ok=True)
+        ok, msg = cf.rclone("copyto", f"{runs}/{run}/{f}", str(dest / f), size=200_000_000)
+        if not ok:
+            raise SystemExit(f"cannot download {runs}/{run}/{f}: {msg}")
+    return dest / "timeline" / "cow_timeline.parquet"
 
 
 def vision_windows(path: Path, run_json: str | None, cows, end, n: int, S: dict):
@@ -250,21 +315,25 @@ def vision_windows(path: Path, run_json: str | None, cows, end, n: int, S: dict)
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--ledger", required=True, metavar="FILE", help="the farm's calving ledger (.xlsx)")
+    ap.add_argument("--ledger", default=None, metavar="FILE",
+                    help="calving ledger: local path or name on Drive (default: the newest on Drive)")
     ap.add_argument("--farm", default="gazit")
     ap.add_argument("--grid", default=str(cf.DEFAULT_GRID), help="collar grid (default %(default)s)")
     ap.add_argument("--timeline", default=None, help="cow_timeline.parquet or its folder (default: newest run)")
     ap.add_argument("--run-json", default=None, help="run.json of the timeline's run (default: one folder up)")
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--times", default=None, metavar="CSV", help="calving times corrected from video")
+    ap.add_argument("--no-upload", action="store_true", help="don't copy the output to Drive")
     ap.add_argument("--settings", default=str(cf.DEFAULT_SETTINGS))
     ap.add_argument("--out", default=str(DEFAULT_OUT), help="output .npz (default %(default)s)")
     args = ap.parse_args()
 
     S = cf.load_settings(Path(args.settings))
     W = S["window_min"]
-    L = read_ledger(Path(args.ledger).expanduser(), args.farm, S, args.times)
-    G = cf.load_grid(args.grid, animals=set(L.cow_id))
+    ledger = get_ledger(args.ledger, args.farm, S)
+    L = read_ledger(ledger, args.farm, S, args.times)
+    grid = get_grid(Path(args.grid).expanduser(), S)
+    G = cf.load_grid(grid, animals=set(L.cow_id))
     if G.C != cf.transform_settings(S):
         raise SystemExit("collar_grid was built with other settings: run model/collar_features.py again")
 
@@ -288,7 +357,7 @@ def main() -> int:
     tl = None if args.no_vision else find_timeline(args.timeline)
     if tl is None:
         if not args.no_vision:
-            log(f"WARNING: no timeline under {RUNS}: no vision")
+            log(f"WARNING: no timeline under {RUNS} or on Drive: no vision")
         V, state, names = np.zeros((len(L), n, 0), np.float32), np.zeros((len(L), n), np.int8), []
     else:
         log(f"vision: {tl}")
@@ -296,7 +365,7 @@ def main() -> int:
 
     use = (L.why_not == "").to_numpy()
     U = L[use]
-    meta = {"created": datetime.now().isoformat(timespec="seconds"), "ledger": Path(args.ledger).name,
+    meta = {"created": datetime.now().isoformat(timespec="seconds"), "ledger": ledger.name,
             "grid": str(args.grid), "timeline": str(tl) if tl else None, "transform": G.C,
             "collar_channels": cf.COLLAR_CHANNELS, "vision_features": names, "herd_names": HERD_NAMES,
             "measures": cf.MEASURES, "min_context_h": S["min_context_h"],
@@ -327,6 +396,8 @@ def main() -> int:
             f"{(ok & own).sum()} with their own baseline, {(ok & (b['vision_s'].sum(1) > 0)).sum()} with named vision")
     R.to_csv(out.with_name("calvings.csv"), index=False)
     log(f"wrote {out} and calvings.csv")
+    if not args.no_upload and not cf.upload([out, out.with_name("calvings.csv"), *cf.grid_files(grid)], S):
+        return 1
     return 0
 
 

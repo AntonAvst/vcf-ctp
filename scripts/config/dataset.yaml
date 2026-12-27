@@ -3,6 +3,10 @@
 # limit come from identity.yaml → timeline, so the dataset and the cow timeline
 # always use the same grid.
 
+drive_ledger_folder: raw_data/calving_ledger   # both inside cli.yaml's storage.drive_folder:
+drive_output_folder: model                     # the ledger is read from the first, every output
+                                               # is copied to the second
+
 periods:                        # collar exports to use, both days inclusive. A calving belongs to
   jul: [2026-07-11, 2026-07-30] #   the period its calving time falls in; the name is stored with it
   aut: [2026-09-01, 2026-10-21]

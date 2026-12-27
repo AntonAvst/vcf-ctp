@@ -17,18 +17,21 @@ Output (default ~/thesis_workspace/model/):
                         IQR per measure, and median and spread across collars
                         per window (used when a cow has no history of her own)
   collar_grid.json      settings, days, counts
+All three are then copied to Drive (dataset.yaml drive_output_folder).
 
 Times are naive local time, as in the exports and the timeline.
 
 Usage (from scripts/):
     python3 model/collar_features.py                    # exports from Drive (day cache)
     python3 model/collar_features.py --collar-dir DIR   # local copies of the CSVs
+    ... --no-upload                                     # keep the output on this machine
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import time
 from datetime import date, datetime, timedelta
@@ -83,6 +86,50 @@ def load_settings(path: Path = DEFAULT_SETTINGS) -> dict:
 def period_days(S: dict) -> list[date]:
     return sorted({a + timedelta(days=i) for a, b in S["periods"].values()
                    for i in range((b - a).days + 1)})
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Drive
+# ─────────────────────────────────────────────────────────────────────────────
+
+def rclone(*args: str, size: int = 0) -> tuple[bool, str]:
+    """Run rclone; (ok, its output or the error). size: bytes to move, for the time limit."""
+    import drive_manager as dm
+    try:
+        r = subprocess.run(["rclone", *args], capture_output=True, text=True,
+                           timeout=dm._transfer_timeout(size))
+    except FileNotFoundError:
+        return False, "rclone is not installed"
+    except subprocess.TimeoutExpired:
+        return False, "timed out"
+    return r.returncode == 0, r.stdout if r.returncode == 0 else (r.stderr or "").strip()[-400:]
+
+
+def drive_path(relative: str) -> str:
+    import drive_manager as dm
+    return f"{dm.DRIVE_ROOT}/{relative.strip('/')}"
+
+
+def grid_files(path: Path) -> list[Path]:
+    return [path, path.with_suffix(".npz"), path.with_suffix(".json")]
+
+
+def upload(files: list[Path], S: dict) -> bool:
+    """Copy outputs to Drive. rclone skips files that are already there unchanged."""
+    dest = drive_path(S["drive_output_folder"])
+    failed = []
+    for f in files:
+        log(f"to Drive: {f.name} ({f.stat().st_size / 1e6:,.1f} MB)")
+        ok, msg = rclone("copyto", str(f), f"{dest}/{f.name}", size=f.stat().st_size)
+        if not ok:
+            failed.append(f.name)
+            log(f"WARNING: {f.name} not uploaded: {msg}")
+    if failed:
+        log(f"WARNING: {len(failed)} of {len(files)} files are only in {files[0].parent}. "
+            f"Run build_training_windows.py again to retry; it uploads the grid too")
+    else:
+        log(f"on Drive: {dest}")
+    return not failed
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -399,6 +446,7 @@ def main() -> int:
     ap.add_argument("--collar-dir", default=None, metavar="DIR", help="local collar CSVs (default Drive)")
     ap.add_argument("--settings", default=str(DEFAULT_SETTINGS))
     ap.add_argument("--out", default=str(DEFAULT_GRID), help="output parquet (default %(default)s)")
+    ap.add_argument("--no-upload", action="store_true", help="don't copy the output to Drive")
     args = ap.parse_args()
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -435,6 +483,8 @@ def main() -> int:
     out.with_suffix(".json").write_text(json.dumps(info, indent=2, default=str))
     log(f"wrote {out}: {info['animals']} collars, {len(done)} days, {info['animal_days']:,} collar-days "
         f"({time.time() - t0:.0f} s)")
+    if not args.no_upload and not upload(grid_files(out), S):
+        return 1
     return 0
 
 
