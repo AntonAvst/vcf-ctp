@@ -147,7 +147,7 @@ REQUIRED = {
                "min_margin", "max_p", "stretch_rounds", "stretch_gap_s"],
     "huddle": ["near_dist", "min_neighbours", "edge_window_s", "min_share", "factor"],
     "propagation": ["stitch_weight_short", "stitch_weight_still", "reconnect_max_gap_s",
-                    "reconnect_min_cos", "reconnect_margin", "reconnect_weight", "cross_min_s",
+                    "reconnect_min_cos", "reconnect_margin", "reconnect_max_dist", "reconnect_weight", "cross_min_s",
                     "cross_weight", "max_hops", "max_reach_s", "min_conf", "contest_margin"],
 }
 
@@ -1160,7 +1160,11 @@ def reconnect_edges(T, ch, emb, in_node, out_node, crowd, S) -> pd.DataFrame:
     """A chain that ends, and a later chain on the same camera that starts close
     enough to be reached at walking speed and looks alike (cosine ≥
     reconnect_min_cos). Kept only when each is the other's best match by
-    reconnect_margin over every other reachable candidate with an embedding."""
+    reconnect_margin over every other reachable candidate with an embedding,
+    and the jump from one's end to the other's start is at most
+    reconnect_max_dist box sizes (applied after the best-match choice, so a far
+    best match drops the link and promotes no runner-up; the count dropped is
+    in R.attrs["too_far"])."""
     p, c, h, st = S.propagation, S.constraints, S.huddle, S.stitching
     live = ch[~ch.noise]
     first = T[T.chain_pos == 0].set_index("chain").reindex(live.index)["key"]
@@ -1202,12 +1206,17 @@ def reconnect_edges(T, ch, emb, in_node, out_node, crowd, S) -> pd.DataFrame:
     keep = ((R.cos >= p.reconnect_min_cos) & (R.cos == best_a) & (R.cos == best_b)
             & (R.cos - second_a >= p.reconnect_margin) & (R.cos - second_b >= p.reconnect_margin))
     R = R[keep]
+    far = R.dist > p.reconnect_max_dist
+    too_far = int(far.sum())
+    R = R[~far]
     a, b = R.a.to_numpy(), R.b.to_numpy()
     crowded = np.maximum(crowd.crowd_end.to_numpy()[a], crowd.crowd_start.to_numpy()[b]) >= h.min_share
-    return pd.DataFrame({"a_node": out_node[a], "b_node": in_node[b], "a_track": a, "b_track": b,
-                         "kind": "reconnect", "weight": p.reconnect_weight, "crowded": crowded,
-                         "gap_s": R.gap_s.to_numpy(), "dist": R.dist.to_numpy(),
-                         "cos": R.cos.to_numpy(), "n_s": np.nan})
+    out = pd.DataFrame({"a_node": out_node[a], "b_node": in_node[b], "a_track": a, "b_track": b,
+                        "kind": "reconnect", "weight": p.reconnect_weight, "crowded": crowded,
+                        "gap_s": R.gap_s.to_numpy(), "dist": R.dist.to_numpy(),
+                        "cos": R.cos.to_numpy(), "n_s": np.nan})
+    out.attrs["too_far"] = too_far
+    return out
 
 
 CROSS_MIN_PRESENCE_OVERLAP = 0.5   # the two tracks' time in the zone must mostly coincide
@@ -1508,8 +1517,11 @@ def solve_part2(T, ch, C, X, P, emb, slots, S, L, gl, collar, out: Path, timings
     timings["collar_s"] = round(time.time() - t0, 1)
 
     t0 = time.time()
-    edges = pd.concat([stitch_edges(C, T, in_node, out_node, crowd, S),
-                       reconnect_edges(T, ch, emb, in_node, out_node, crowd, S),
+    rec = reconnect_edges(T, ch, emb, in_node, out_node, crowd, S)
+    reconnect_too_far = int(rec.attrs.get("too_far", 0))
+    if reconnect_too_far:
+        log(f"reconnect: {reconnect_too_far} links dropped as jumps > {S.propagation.reconnect_max_dist} box sizes")
+    edges = pd.concat([stitch_edges(C, T, in_node, out_node, crowd, S), rec,
                        cross_edges(T, X, switched, in_node, out_node, S)], ignore_index=True)
     edges = edges[(edges.a_node >= 0) & (edges.b_node >= 0)]
 
@@ -1618,7 +1630,7 @@ def solve_part2(T, ch, C, X, P, emb, slots, S, L, gl, collar, out: Path, timings
         },
         "appearance": _appearance_summary(AP, S.appearance),
         "links": {k: int(v) for k, v in edges.kind.value_counts().items()}
-                 | {"crowded": int(edges.crowded.sum())},
+                 | {"crowded": int(edges.crowded.sum()), "reconnect_too_far": reconnect_too_far},
         "anchors": {k: int(v) for k, v in anchors.source.value_counts().items()},
         "propagation": {
             "nodes_with_cow": int(len(got)),

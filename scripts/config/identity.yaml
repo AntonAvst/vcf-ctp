@@ -133,6 +133,8 @@ propagation:
   reconnect_max_gap_s: 600      # a chain ending and a later one starting on the same camera:
   reconnect_min_cos: 0.85       #   reachable at walking speed, alike, and each other's best by
   reconnect_margin: 0.03        #   this margin over every other reachable candidate
+  reconnect_max_dist: 2.0       #   and the jump end → start is at most this many box sizes (12 Jul labels:
+                                #   4 of 8 wrong reconnects jumped further, none of 30 right ones)
   reconnect_weight: 0.75
   cross_min_s: 30               # two cameras: seconds with exactly one track in the shared zone on each
   cross_weight: 0.75
