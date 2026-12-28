@@ -54,6 +54,12 @@ is downloaded on its own just before it is tracked and deleted afterwards (no
 zip on disk). A video already tracked from a zip is skipped; one still pending
 from a zip is taken over by its date folder. A failed download puts the video
 back in the queue for a retry after a back-off (15 min, 30 min, ... ≤ 1 h).
+The folder is listed again every --rescan-minutes (default 15) while the runner
+works, so videos and date folders added to Drive are picked up without a
+restart. When nothing is left it stays up and waits for new videos; stop it
+with the STOP file or Ctrl+C. --rescan-minutes 0: list once at start and exit
+when everything is tracked. A video removed from Drive before it was tracked is
+dropped from the queue.
 Run it inside tmux (and with `nice -n 10` to keep the laptop responsive).
 
 Several machines (--drive-videos only): runners on different machines share
@@ -289,15 +295,26 @@ def expand_dates(spec: list[str] | None) -> set[str] | None:
 
 def drive_list_videos(folder: str) -> dict[str, dict[str, int]]:
     """{date folder: {video name: size}} of the loose videos in
-    DRIVE_ROOT/folder/<YYYY-MM-DD>/ (other files and folders are ignored)."""
+    DRIVE_ROOT/folder/<YYYY-MM-DD>/ (other files and folders are ignored).
+    Also runs in a worker thread (periodic check), where a stop cancels it."""
     remote = f"{dmod.DRIVE_ROOT}/{folder.strip('/')}/"
-    r = subprocess.run(["rclone", "lsf", "-R", "--files-only", "--format", "sp",
-                        "--separator", "|", remote],
-                       capture_output=True, text=True, timeout=600)
-    if r.returncode != 0:
-        raise RuntimeError(f"could not list {remote}: {r.stderr.strip()}")
+    proc = subprocess.Popen(["rclone", "lsf", "-R", "--files-only", "--format", "sp",
+                             "--separator", "|", remote],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    _register(proc, download=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=600)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise RuntimeError(f"could not list {remote}: no answer in 10 min")
+    finally:
+        _unregister(proc)
+    if proc.returncode != 0:
+        raise RuntimeError(f"could not list {remote}: {stderr.strip()[-300:]}")
     out: dict[str, dict[str, int]] = {}
-    for line in r.stdout.splitlines():
+    for line in stdout.splitlines():
         size, _, rel = line.strip().partition("|")
         parts = rel.split("/")
         if len(parts) == 2 and _DATE_DIR_RE.match(parts[0]) \
@@ -837,16 +854,38 @@ class Runner:
         self.state.save()
 
     def refresh_drive_videos(self) -> None:
-        """One source per date folder of loose videos on Drive."""
-        a, S = self.args, self.state.sources
-        folder = a.drive_videos.strip("/")
+        """One source per date folder of loose videos on Drive (at start)."""
+        folder = self.args.drive_videos.strip("/")
         try:
             listing = drive_list_videos(folder)
         except Exception as e:
-            known = sum(1 for x in S.values() if x["kind"] == "drive_dir")
+            known = sum(1 for x in self.state.sources.values() if x["kind"] == "drive_dir")
             self.log(f"WARNING: could not list {folder}/ on Drive ({e}) — continuing with the "
                      f"{known} date folder(s) already in state.json")
             return
+        self.apply_listing(folder, listing)
+
+    def apply_listing(self, folder: str, listing: dict) -> tuple[list[str], list[str]]:
+        """Bring the sources and videos in line with a listing of the date
+        folders (main thread). Returns (video names added, names dropped)."""
+        S, V = self.state.sources, self.state.videos
+        # No longer in its folder and not tracked yet (deleted, renamed or moved to
+        # another date): drop it, or its download would be retried for ever.
+        # Running, finished and upload_pending videos are never touched.
+        gone = []
+        for key, src in S.items():
+            if src["kind"] != "drive_dir" or src["ref"].rsplit("/", 1)[0] != folder:
+                continue
+            files = listing.get(src["name"], {})
+            for name in [n for n in src.get("members", {}) if n not in files]:
+                v = V.get(name)
+                if v is not None and v["source"] == key:
+                    if v["status"] not in ("pending", "failed"):
+                        continue
+                    del V[name]
+                    gone.append(name)
+                del src["members"][name]
+        known = set(V)
         for date, files in sorted(listing.items()):
             key = f"drivedir:{folder}/{date}"
             src = S.setdefault(key, {"kind": "drive_dir", "ref": f"{folder}/{date}", "name": date,
@@ -855,10 +894,31 @@ class Runner:
             for name, size in files.items():
                 members[name] = {"size": size, "rel": f"{folder}/{date}/{name}"}
             src["size"] = sum(m["size"] for m in members.values())
-            if src["status"] in ("done", "done_with_failures") and any(
-                    self.state.videos.get(n, {}).get("status") != "done" for n in files):
-                src["status"] = "open"                 # new videos appeared in this folder
             self._register_videos(key)
+            if src["status"] in ("done", "done_with_failures") and any(
+                    self.eligible(v) for _, v in self.own_videos(key)):
+                src["status"] = "open"                 # new videos appeared in this folder
+        return [n for n in V if n not in known], gone
+
+    def apply_rescan(self, listing: dict) -> None:
+        """Take over the result of a periodic check of Drive (main thread)."""
+        new, gone = self.apply_listing(self.args.drive_videos.strip("/"), listing)
+        if not new and not gone:
+            return
+        self.state.save()
+        if self.board is not None:
+            self.board._snap = None        # a new name may come with a new done marker (rename_session)
+        dates: dict[str, int] = {}
+        for n in new:
+            date = self.state.sources[self.state.videos[n]["source"]]["name"]
+            dates[date] = dates.get(date, 0) + 1
+        if new:
+            wanted = expand_dates(self.args.dates)
+            self.log(f"Drive check: {len(new)} new video(s): " + ", ".join(
+                f"{d} ({n})" + ("" if wanted is None or d in wanted else " — not in --dates")
+                for d, n in sorted(dates.items())))
+        for n in gone:
+            self.log(f"Drive check: {n} is no longer in its folder on Drive — dropped from the queue")
 
     def selected_sources(self) -> list[str]:
         S = self.state.sources
@@ -966,7 +1026,8 @@ class Runner:
         if v.get("retry_after", 0) > time.time():
             return False
         return (v["status"] == "pending"
-                or (v["status"] == "failed" and v["attempts"] < self.args.max_attempts))
+                or (v["status"] == "failed"
+                    and v["attempts"] < getattr(self.args, "max_attempts", 2)))   # plan has none
 
     def next_video_retry(self, keys: list[str]):
         """(time, name) of the soonest video waiting out a download back-off."""
@@ -1480,6 +1541,7 @@ class Runner:
         elif not self.workers_file.exists():
             self.workers_file.write_text("1\n")
         self._workers = -1
+        rescan_s = self.args.rescan_minutes * 60 if self.args.drive_videos else 0
         self.refresh_sources()
         for v in self.state.videos.values():         # a crash/reboot mid-video
             if v["status"] == "running":
@@ -1507,7 +1569,11 @@ class Runner:
                     if self.host_path else ""))
         self.retry_upload_pending()
 
-        pool = cf.ThreadPoolExecutor(max_workers=MAX_WORKERS + 1)
+        if rescan_s:
+            self.log(f"Drive is checked for new videos every {self.args.rescan_minutes:g} min; "
+                     f"to stop the runner: touch {self.stop_file}")
+
+        pool = cf.ThreadPoolExecutor(max_workers=MAX_WORKERS + 2)
         running: dict = {}            # future -> video name
         sizes: dict = {}              # video name -> size (disk reservation)
         download = None               # (future, key)
@@ -1515,6 +1581,9 @@ class Runner:
         last_upload_retry = time.time()
         last_progress = time.time()
         upload_retry = None           # future of a background re-check of upload_pending videos
+        rescan = None                 # future of a background listing of the Drive videos
+        last_rescan = time.time()
+        rescan_failed = False
         try:
             while True:
                 # 1. collect finished work
@@ -1535,6 +1604,22 @@ class Runner:
                     except Exception as e:
                         self.log(f"  upload re-check error: {e!r}")
                     upload_retry = None
+                if rescan is not None and rescan.done():
+                    fut, rescan = rescan, None
+                    last_rescan = time.time()
+                    try:
+                        listing = fut.result()
+                    except Exception as e:
+                        if not rescan_failed and not self.should_stop():
+                            self.log(f"WARNING: Drive check failed ({e}) — tried again every "
+                                     f"{self.args.rescan_minutes:g} min")
+                        rescan_failed = True
+                    else:
+                        if rescan_failed:
+                            self.log("Drive check works again")
+                        rescan_failed = False
+                        self.apply_rescan(listing)
+                        keys = self.selected_sources()
                 if download and download[0].done():
                     fut, key = download
                     download = None
@@ -1649,12 +1734,21 @@ class Runner:
                     if items:
                         upload_retry = pool.submit(self.upload_retry_job, items)
 
+                #    and look for new videos on Drive
+                if rescan_s and rescan is None and time.time() - last_rescan >= rescan_s:
+                    rescan = pool.submit(drive_list_videos, self.args.drive_videos)
+
                 # 7. finished? paused? waiting for Drive?
                 if not running and download is None and upload_retry is None:
                     left, blocked = self.work_left_for_me(keys)
                     if not left and self.next_download(keys) is None:
                         retry = self.next_download_retry(keys) or self.next_video_retry(keys)
-                        if retry is None:
+                        if retry is None and rescan_s:
+                            self.waiting("Nothing left to track"
+                                         + (f" for this machine ({len(blocked)} video(s) left to "
+                                            f"other machines)" if blocked else "")
+                                         + " — waiting for new videos on Drive")
+                        elif retry is None:
                             if blocked:
                                 self.log(f"Nothing left for this machine; {len(blocked)} video(s) "
                                          f"are left to other machines — run with --share-folders "
@@ -1662,14 +1756,16 @@ class Runner:
                                 for b in blocked[:20]:
                                     self.log(f"    {b}")
                             break
-                        self.waiting(f"Waiting for Drive: next download try of {retry[1]} at "
-                                     f"{datetime.fromtimestamp(retry[0]):%H:%M}")
+                        else:
+                            self.waiting(f"Waiting for Drive: next download try of {retry[1]} at "
+                                         f"{datetime.fromtimestamp(retry[0]):%H:%M}")
                     if target == 0:
                         self.waiting(f"Paused (WORKERS=0) — waiting; "
                                      f"echo 2 > {self.workers_file} to continue")
 
                 waitables = (list(running) + ([download[0]] if download else [])
-                             + ([upload_retry] if upload_retry is not None else []))
+                             + ([upload_retry] if upload_retry is not None else [])
+                             + ([rescan] if rescan is not None else []))
                 if waitables:
                     cf.wait(waitables, timeout=min(POLL_S, max(every, 1)) if every > 0 else POLL_S,
                             return_when=cf.FIRST_COMPLETED)
@@ -1847,6 +1943,10 @@ def main() -> None:
             p.add_argument("--progress-every", type=int, default=60, metavar="SECONDS",
                            help="print each running video's progress this often "
                                 "(default 60; 0 = off)")
+            p.add_argument("--rescan-minutes", type=float, default=15.0, metavar="MIN",
+                           help="with --drive-videos: look for new videos on Drive this often, "
+                                "and keep waiting for more when everything is tracked "
+                                "(default 15; 0 = list once at start and exit when done)")
             p.add_argument("--no-summary", action="store_true",
                            help="don't run summarize_session.py on each video's outputs "
                                 "before they are deleted")
@@ -1869,6 +1969,8 @@ def main() -> None:
     p.add_argument("video", help="video file name, or 'all' for every failed video")
     args = ap.parse_args()
 
+    if getattr(args, "rescan_minutes", 0) < 0:
+        ap.error("--rescan-minutes must be 0 or more")
     if getattr(args, "machine", None):
         os.environ["THESIS_MACHINE"] = args.machine    # read by drive_manager + child processes
     config.init(getattr(args, "params", None))
