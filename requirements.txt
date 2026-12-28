@@ -13,6 +13,7 @@ numpy
 pandas
 pyarrow
 pyyaml
+openpyxl          # the calving ledger (.xlsx)
 tqdm
 
 # The calving-type model (scripts/model/): baselines and figures

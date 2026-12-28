@@ -11,6 +11,13 @@ label (a cow not in the group that day is almost always a mistyped number),
 and by identity_labels.py --check for labels saved before the check existed.
 The same lists are the candidate cows for collar matching.
 
+The farm's list usually drops a cow the day before she calves (7589 calved on
+17 Jul 03:00, last listed 16 Jul), which would leave her last hours out. So a cow
+is also counted on the day the calving ledger says she calved, if she was listed
+the day before (keep_until_calving). The ledger is the newest one in dataset.yaml
+drive_ledger_folder on Drive (copy in <cache>/calving_ledger/); without one the
+lists are used as they are, with a warning.
+
 The files are small (~120 KB), so they are copied whole into
 <cache>/group_list/ and downloaded again only when their size on Drive
 changes. If Drive can't be reached, the local copies are used.
@@ -24,7 +31,7 @@ from __future__ import annotations
 
 import csv
 import fnmatch
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 DEFAULT_PATTERN = "daily_status_*.csv"
@@ -109,9 +116,112 @@ def _parse_file(path: Path, days: dict[date, set[int]], groups: set[str]) -> int
     return n
 
 
-def load(cache: Path = DEFAULT_CACHE, pattern: str = DEFAULT_PATTERN, log=print) -> GroupList | None:
+def keep_until_calving(days: dict[date, set[int]], calvings) -> dict[date, set[int]]:
+    """Add each cow to the list of her calving day if she was listed the day
+    before. calvings: (cow, day) pairs. Changes days; returns what was added.
+    Not added: a cow not listed the day before (she calved elsewhere), and days
+    the files don't cover."""
+    added: dict[date, set[int]] = {}
+    for cow, d in calvings:
+        if d in days and cow not in days[d] and cow in days.get(d - timedelta(days=1), ()):
+            added.setdefault(d, set()).add(cow)
+    for d, cows in added.items():
+        days[d] |= cows
+    return added
+
+
+def _find_ledger(cache: Path, log=print, drive: bool = True) -> Path | None:
+    """The newest calving ledger on Drive, copied to <cache>/calving_ledger/
+    (again only when its size changes); the newest local copy if Drive can't be
+    reached; None if there is neither."""
+    import subprocess
+
+    import yaml
+
+    import calving_ledger_ingest as cli
+    import drive_manager as dm
+
+    def usable(name: str) -> bool:
+        return name.lower().endswith((".xlsx", ".xls")) and any(f in name.lower() for f in cli.ADAPTERS)
+
+    local_dir = Path(cache).expanduser() / "calving_ledger"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    if drive:
+        settings = yaml.safe_load((Path(__file__).resolve().parent / "config" / "dataset.yaml")
+                                  .read_text(encoding="utf-8"))
+        folder = f"{dm.DRIVE_ROOT}/{settings['drive_ledger_folder'].strip('/')}"
+        try:
+            r = subprocess.run(["rclone", "lsf", "--files-only", "--format", "tsp",
+                                "--separator", "|", folder],
+                               capture_output=True, text=True, timeout=60)
+            rows = [x.split("|", 2) for x in r.stdout.splitlines()] if r.returncode == 0 else []
+        except (OSError, subprocess.TimeoutExpired):
+            rows = []
+        rows = sorted(x for x in rows if len(x) == 3 and usable(x[2]))
+        if rows:
+            _, size, name = rows[-1]                     # last modified
+            local = local_dir / name
+            if local.exists() and str(local.stat().st_size) == size:
+                return local
+            ok, _ = dm._rclone_download(f"{folder}/{name}", local, timeout=120)
+            if ok:
+                return local
+        log("calving ledger: not reachable on Drive — using the local copy, if there is one")
+    have = sorted((p for p in local_dir.iterdir() if usable(p.name)), key=lambda p: p.stat().st_mtime)
+    return have[-1] if have else None
+
+
+def _add_calving_days(days: dict[date, set[int]], ledger: str | Path | None, cache: Path,
+                      log=print, drive: bool = True) -> None:
+    """keep_until_calving with the ledger file given, else the newest one. A
+    ledger given by name must be readable; a missing one is only a warning."""
+    import calving_ledger_ingest as cli
+    if ledger and not Path(ledger).expanduser().is_file():
+        raise SystemExit(f"calving ledger: no file {ledger}")
+    path = Path(ledger).expanduser() if ledger else None
+    try:
+        path = path or _find_ledger(cache, log, drive)
+        if path is None:
+            log("WARNING: no calving ledger — cows the list drops the day before calving "
+                "are missing on their calving day")
+            return
+        farm = next((f for f in cli.ADAPTERS if f in path.name.lower()), "gazit")
+        L = cli.ADAPTERS[farm]().load_and_parse(str(path))
+        calvings = [(int(float(c)), t.date()) for c, t in zip(L.real_id, L.calving_dt) if t == t]
+    except Exception as e:
+        if ledger:
+            raise
+        log(f"WARNING: calving ledger not read ({e}) — cows the list drops the day before "
+            "calving are missing on their calving day")
+        return
+    added = keep_until_calving(days, calvings)
+    log(f"group list: {sum(map(len, added.values()))} cow(s) kept in the group on their calving "
+        f"day (the list drops them the day before), from {path.name}")
+
+
+def load_local(path: str | Path, ledger: str | Path | None = None, cache: Path = DEFAULT_CACHE,
+               log=print) -> GroupList | None:
+    """The group list in a local file or folder of CSVs. None if nothing was read."""
+    p = Path(path).expanduser()
+    files = sorted(p.glob("*.csv")) if p.is_dir() else [p]
+    days: dict[date, set[int]] = {}
+    groups: set[str] = set()
+    for f in files:
+        _parse_file(f, days, groups)
+    if not days:
+        log(f"group list: nothing read from {p}")
+        return None
+    _add_calving_days(days, ledger, cache, log)
+    gl = GroupList(days, groups, [f.name for f in files])
+    log(f"group list: {gl.name}, {len(days)} days from {', '.join(gl.sources)}")
+    return gl
+
+
+def load(cache: Path = DEFAULT_CACHE, pattern: str = DEFAULT_PATTERN, log=print,
+         ledger: str | Path | None = None) -> GroupList | None:
     """The group lists matching pattern in the collar folder on Drive (local
-    copies if Drive is unreachable). None if there are none anywhere."""
+    copies if Drive is unreachable), with each cow kept until her calving day.
+    None if there are none anywhere."""
     import drive_manager as dm
 
     local_dir = Path(cache).expanduser() / "group_list"
@@ -144,6 +254,7 @@ def load(cache: Path = DEFAULT_CACHE, pattern: str = DEFAULT_PATTERN, log=print)
     if not days:
         log(f"group list: no '{pattern}' file in {dm.DRIVE_COLLAR_PREFIX}/ — cow ids won't be checked")
         return None
+    _add_calving_days(days, ledger, cache, log, drive=listing is not None)
     gl = GroupList(days, groups, [p.name for p in files])
     a, b = gl.first_last()
     log(f"group list: {gl.name}, {len(days)} days ({a} – {b}) from {', '.join(gl.sources)}")

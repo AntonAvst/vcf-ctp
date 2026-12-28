@@ -303,21 +303,14 @@ def find_run(arg: str | None, runs: Path) -> Path:
     return cands[-1]
 
 
-def load_group_list(path: str | None):
+def load_group_list(path: str | None, ledger: str | None = None):
+    """The daily group lists: from a local file or folder, else from Drive. Cows
+    are kept in the group on their calving day (group_list.keep_until_calving)."""
     import group_list
-    if not path:
-        import config
-        return group_list.load(pattern=config.cli().display_tracks.group_list_pattern, log=log)
-    p = Path(path).expanduser()
-    files = sorted(p.glob("*.csv")) if p.is_dir() else [p]
-    days, groups = {}, set()
-    for f in files:
-        group_list._parse_file(f, days, groups)
-    if not days:
-        raise SystemExit(f"group list: nothing read from {p}")
-    gl = group_list.GroupList(days, groups, [f.name for f in files])
-    log(f"group list: {gl.name}, {len(days)} days from {', '.join(gl.sources)}")
-    return gl
+    if path:
+        return group_list.load_local(path, ledger, log=log)
+    import config
+    return group_list.load(pattern=config.cli().display_tracks.group_list_pattern, log=log, ledger=ledger)
 
 
 def collar_days(collar_dir: str | None) -> set[date]:
@@ -633,6 +626,8 @@ def main() -> int:
     ap.add_argument("--no-sensor", action="store_true", help="no collar columns")
     ap.add_argument("--collar-dir", default=None, metavar="DIR", help="local collar CSVs (default Drive)")
     ap.add_argument("--group-list", default=None, metavar="FILE", help="local group list (default Drive)")
+    ap.add_argument("--ledger", default=None, metavar="FILE",
+                    help="local calving ledger, for the cows' calving days (default: newest on Drive)")
     ap.add_argument("--out", default=None, help="output folder (default <run>/timeline)")
     ap.add_argument("--no-upload", action="store_true", help="don't amend the timeline on Drive")
     ap.add_argument("--overwrite-days", action="store_true",
@@ -642,7 +637,7 @@ def main() -> int:
     t_start = time.time()
     S = load_settings(Path(args.settings), args.window_min)
     run = None if args.sensor_only else find_run(args.run, Path(args.runs).expanduser())
-    gl = load_group_list(args.group_list)
+    gl = load_group_list(args.group_list, args.ledger)
     if gl is None:
         raise SystemExit("no group list: the timeline's cows come from it")
 

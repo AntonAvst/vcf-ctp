@@ -602,22 +602,13 @@ def day_of(t: float):
 # 5. Inputs: group list, hand labels, collar data
 # ─────────────────────────────────────────────────────────────────────────────
 
-def load_group_list(path: str | None):
-    """The daily group lists: from a local file or folder, else from Drive."""
+def load_group_list(path: str | None, ledger: str | None = None):
+    """The daily group lists: from a local file or folder, else from Drive. Cows
+    are kept in the group on their calving day (group_list.keep_until_calving)."""
     import group_list
-    if not path:
-        return group_list.load(pattern=config.cli().display_tracks.group_list_pattern, log=log)
-    p = Path(path).expanduser()
-    files = sorted(p.glob("*.csv")) if p.is_dir() else [p]
-    days, groups = {}, set()
-    for f in files:
-        group_list._parse_file(f, days, groups)
-    if not days:
-        log(f"group list: nothing read from {p}")
-        return None
-    gl = group_list.GroupList(days, groups, [f.name for f in files])
-    log(f"group list: {gl.name}, {len(days)} days from {', '.join(gl.sources)}")
-    return gl
+    if path:
+        return group_list.load_local(path, ledger, log=log)
+    return group_list.load(pattern=config.cli().display_tracks.group_list_pattern, log=log, ledger=ledger)
 
 
 def load_label_rows(path: str | None) -> list[dict]:
@@ -1761,7 +1752,7 @@ def run(sessions, settings_path: Path, out_root: Path, identities: dict | None =
     part2 = None
     if identities is not None:
         t0 = time.time()
-        gl = load_group_list(identities.get("group_list"))
+        gl = load_group_list(identities.get("group_list"), identities.get("ledger"))
         if gl is None:
             log("WARNING: no group list — cow ids are not checked against the group, "
                 "and collar matching scores every collar")
@@ -1909,6 +1900,8 @@ def main() -> int:
                     help="hand labels from a local folder of <session_id>.csv (default: Drive)")
     ap.add_argument("--group-list", default=None, metavar="FILE",
                     help="daily group list CSV, or a folder of them (default: Drive)")
+    ap.add_argument("--ledger", default=None, metavar="FILE",
+                    help="local calving ledger, for the cows' calving days (default: newest on Drive)")
     ap.add_argument("--collar-dir", default=None, metavar="DIR",
                     help="collar CSVs (behavior_data_*.csv / kinetic_data_*.csv) from a local folder "
                          "(default: Drive, via drive_manager's day cache)")
@@ -1928,6 +1921,7 @@ def main() -> int:
             + " — run with --sync, or summarize_session.py first")
         return 1
     ident = None if args.stitch_only else {"labels": args.labels, "group_list": args.group_list,
+                                           "ledger": args.ledger,
                                            "collar_dir": args.collar_dir, "no_collar": args.no_collar,
                                            "holdout_by": args.holdout_by}
     out = run(sessions, Path(args.settings), Path(args.out), ident, use_pen_filter=not args.no_pen_filter)

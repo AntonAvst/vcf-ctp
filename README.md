@@ -220,7 +220,7 @@ Which cow a raw track `(session_id, temp_id)` is. One CSV per session, `identity
 
 ### `group_list.py` — which cows were in the group each day
 
-Reads the farm's daily status export (`daily_status_*.csv` in `storage.collar_folder` on Drive: `date, group_id, animal_id`; pattern in `cli.yaml display_tracks.group_list_pattern`). Copied whole to `<cache>/group_list/`, downloaded again only when its size on Drive changes; local copies are used when Drive is unreachable. Used for the typo check on hand labels, and the candidate cows for collar matching. `python3 group_list.py 2026-07-12` prints that day's cows; `python3 group_list.py 2026-07-12 733` checks one id and suggests near misses.
+Reads the farm's daily status export (`daily_status_*.csv` in `storage.collar_folder` on Drive: `date, group_id, animal_id`; pattern in `cli.yaml display_tracks.group_list_pattern`). Copied whole to `<cache>/group_list/`, downloaded again only when its size on Drive changes; local copies are used when Drive is unreachable. Used for the typo check on hand labels, and the candidate cows for collar matching. **Calving day:** the farm's list usually drops a cow the day before she calves, so a cow is also counted on the day the calving ledger says she calved, if she was listed the day before. The ledger is the newest one in `dataset.yaml drive_ledger_folder` on Drive (copy in `<cache>/calving_ledger/`; `--ledger FILE` in `solve_identities.py` and `build_cow_timeline.py` for a local one); without a ledger the lists are used as they are, with a warning. `python3 group_list.py 2026-07-12` prints that day's cows; `python3 group_list.py 2026-07-12 733` checks one id and suggests near misses.
 
 ### `solve_identities.py` — identity solve over all session summaries
 
