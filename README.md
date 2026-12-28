@@ -356,7 +356,7 @@ python3 identity_metrics.py RUN_NEW --compare 20261223_231557_23f049
 
 ### `pipeline_metrics.py` — every thesis figure and table on the vision pipeline
 
-One run makes 10 figures and 2 tables, each from whatever input is there, and says what is missing for the rest, so it can be re-run as videos finish. It reads only small files: each session's `track_summary.parquet` + `session_summary.json`, the `processing_log*.csv` files, the names of the videos and collar files on Drive, and one identity solve run. It replaces `pipeline_check.py all` + `metrics_export.py` for the thesis metrics: those read the old shared database, which has none of the batch's sessions.
+One run makes 13 figures and 2 tables, each from whatever input is there, and says what is missing for the rest, so it can be re-run as videos finish. It reads only small files: each session's `track_summary.parquet` + `session_summary.json`, the `processing_log*.csv` files, the names of the videos and collar files on Drive, and one identity solve run. It replaces `pipeline_check.py all` + `metrics_export.py` for the thesis metrics: those read the old shared database, which has none of the batch's sessions.
 
 | Item | Shows | Needs |
 |---|---|---|
@@ -370,18 +370,22 @@ One run makes 10 figures and 2 tables, each from whatever input is there, and sa
 | `fig08_identity` | precision by name source on held-out labels; track-time named by source | a solve run with labels |
 | `fig09_name_reach` | held-out result by time to the nearest label of the same cow | a solve run with labels |
 | `fig10_link_errors` | wrong-link rate by type, crowded or not | a solve run with labels |
+| `fig11_similarity` | embedding cosine of same-cow and different-cow pairs of hand-labelled tracks ≤ 1 h apart, on one camera and across two (AUC in the caption) | a solve run with labels, `--sync` |
+| `fig12_reid_match` | how often the most alike cow, or one of the top 3, is the right one, by time apart and camera, next to guessing | as above |
+| `fig13_reid_margin` | matches that are right and tracks that get one, against the lead asked over the second-best cow | as above |
 | `table1_models` | mAP of boxes, masks and keypoints: the scores stored in `best.pt` at training, or re-measured with `--det-data` / `--pose-data` | model files |
 | `table2_processing` | videos, hours, speed per machine, failures, missing video time; `--compare RUN_B` adds how many units two solve runs agree on | `--sync` |
 
 - Output `~/thesis_workspace/metrics/` (`--out`): `figures/` (PDF for the thesis, PNG preview), `data/` (the numbers behind each figure), `tables/`, `captions.md` (a draft caption per figure with this run's numbers), `metrics.json`. `--only 4,5,t2` remakes some and keeps the rest. `--upload` copies it to Drive `metrics/pipeline/`.
 - Figures 8–10 use `identity_metrics.py`'s own functions, so both scripts always give the same numbers.
+- Figures 11–13 score appearance as the solve does (highest cosine over the pose slots both tracks have, settings from the run's `identity.yaml`), on all labelled tracks of the run; each track is compared with the others, never with itself. Intervals resample cows, since one cow's tracks are not independent. 12 Jul (756 tracks, 30 cows): AUC 0.80 on one camera, 0.62 across cameras; the right cow comes first 59% of the time within 1 h on one camera, and 136 of 143 times when she leads by ≥ 0.05. Cows without a label nearby are not in these figures and would be matched wrongly.
 - **Posture check:** `--posture-sample --videos DIR` picks 100 cows from tracked videos on this machine (half called lying, half standing, one per track, ≥ 40 px) and writes `posture_check.html`. It does not show the pipeline's answer. Press S / L / X, save `posture_labels.csv` into the metrics folder, run again.
 - **Clock problem (found 27 Dec):** a frame's time is start + frame / fps, but 32 of 103 tracked videos hold over 1 min less than the span in their name, camera 38 worst (up to 99 min, 12 Jul 00:00–10:46). Its stored day/night switches come too early by about the missing time, so the frames were lost during the file, not only at its end. Figure 5 spreads such files evenly over their named span (`--clock stored` turns that off). The solve, the collar matching and the timeline still use the stored times.
 - Clips under 1 min are counted in table 2 and left out of the figures. `_17_S20260716…` had lost its camera name (it is camera 38): the logs keep the old name, and the `RENAMED` table matches it with the new one, before and after `rename_session.py` is run.
 
 ```
 python3 pipeline_metrics.py --sync
-python3 pipeline_metrics.py --run 20261223_231557_23f049 --only 6,7,8,9,10
+python3 pipeline_metrics.py --run 20261223_231557_23f049 --only 6,7,8,9,10,11,12,13
 python3 pipeline_metrics.py --pose-data ~/datasets/cow-pose-estimation-2/data.yaml
 python3 pipeline_metrics.py --posture-sample --videos ~/thesis_workspace
 ```

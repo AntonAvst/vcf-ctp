@@ -17,11 +17,16 @@ tracks.db, and changes no pipeline output.
   fig08_identity            precision on held-out labels, and named track-time, by name source
   fig09_name_reach          held-out result against time from the nearest hand label
   fig10_link_errors         wrong-link rate by link type, crowded or not
+  fig11_similarity          embedding cosine of same-cow and different-cow pairs of labelled tracks
+  fig12_reid_match          how often the most alike cow is the right one, by time apart and camera
+  fig13_reid_margin         the same, against the margin asked over the runner-up cow
   table1_models             detection and pose validation scores
   table2_processing         hours of video, speed, failures, repeatability
 
-Figures 6–10 describe one solve run (--run); held-out numbers come from
-identity_metrics.py's own functions, so the two always agree.
+Figures 6–13 describe one solve run (--run); held-out numbers come from
+identity_metrics.py's own functions, so the two always agree. Figures 11–13 take
+the hand labels from that run and the embeddings from the session summaries, and
+score them as the solve does (appearance: in identity.yaml).
 
 Output (--out, default ~/thesis_workspace/metrics/):
   figures/*.pdf (for the thesis) and *.png (preview)
@@ -40,7 +45,7 @@ always in stored seconds, so they are slightly short for those files.
 Usage (from scripts/):
     python3 pipeline_metrics.py --sync                       # fetch inputs from Drive, make everything
     python3 pipeline_metrics.py                              # again, from the local copies
-    python3 pipeline_metrics.py --run 20261223_231557_23f049 --only 6,7,8,9,10
+    python3 pipeline_metrics.py --run 20261223_231557_23f049 --only 6,7,8,9,10,11,12,13
     python3 pipeline_metrics.py --compare RUN_B              # adds how alike two solve runs are to table 2
 
     # figure 2 (and the pose scores in table 1): run the pose model on its labelled images
@@ -92,6 +97,9 @@ TITLES = {
     "fig08_identity": "Identity accuracy and share of time named",
     "fig09_name_reach": "Names by time to the nearest hand label",
     "fig10_link_errors": "Links that join two different cows",
+    "fig11_similarity": "How alike the same cow and different cows look",
+    "fig12_reid_match": "Finding the right cow by appearance alone",
+    "fig13_reid_margin": "When an appearance match can be trusted",
 }
 SID_RE = re.compile(r"_S(\d{14})_E(\d{14})")
 VIDEO_EXT = (".mp4", ".ts", ".avi", ".mov", ".mkv")
@@ -1056,6 +1064,218 @@ def fig10(R: Report, S: dict, links: dict) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Appearance (ReID)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def label_similarity(S: dict, sessions: dict) -> dict:
+    """How alike every two hand-labelled tracks look, scored as the solve does: the
+    highest cosine over the pose slots (camera mode × posture × facing) both have
+    with at least appearance.min_eff effective frames. Tracks labelled as two cows,
+    or that look like two cows (the solve's switch check), are left out.
+
+    → cos (tracks × tracks, −inf where no slot is shared), gap (seconds between
+    them, 0 if they overlap), and the cow and camera of each track."""
+    cfg, L = S["settings"], S["labels"]
+    L = L[L.groupby("key").cow_id.transform("nunique") == 1].drop_duplicates("key").set_index("key")
+    T = S["tracks"].drop_duplicates("key").set_index("key")
+    L = L[L.index.isin(T.index)]
+    E, missing = [], 0
+    for sid, g in L.groupby("session_id"):
+        info = sessions.get(RENAMED.get(sid, sid))
+        p = info["_dir"] / "track_embeds.parquet" if info else None
+        if p is None or not p.exists():
+            missing += 1
+            continue
+        e = pd.read_parquet(p, filters=[("kind", "in", ["track", "slot"])])
+        e["key"] = sid + ":" + e.temp_id.astype(str)
+        E.append(e[e.key.isin(g.index)])
+    if not E:
+        raise Missing("no summaries here for the sessions with hand labels: run with --sync")
+    if missing:
+        log(f"WARNING: appearance: {missing} labelled session(s) have no summary here and are left out")
+    E = pd.concat(E, ignore_index=True)
+
+    sw, lab = E[E.kind == "track"].sort_values("n_eff").drop_duplicates("key", keep="last").set_index("key"), cfg["labels"]
+    span = T.loc[sw.index]
+    two = ((sw.n_eff >= lab["switch_min_eff"]) & (sw.split_gap >= lab["switch_min_gap"])
+           & (sw.split_frac >= lab["switch_min_frac"]) & (sw.split_interleave <= lab["switch_max_interleave"])
+           & (sw.split_t > span.t_start) & (sw.split_t < span.t_end))
+    E = E[(E.kind == "slot") & (E.n_eff >= cfg["appearance"]["min_eff"]) & ~E.key.isin(two.index[two])]
+    if E.empty:
+        raise Missing("the hand-labelled tracks have no usable embeddings")
+
+    vec = np.stack(E.embed.to_numpy()).astype(np.float32)
+    vec /= np.maximum(np.linalg.norm(vec, axis=1, keepdims=True), 1e-8)
+    keys = pd.Index(np.sort(E.key.unique()))
+    at, slot = keys.get_indexer(E.key), (E.modality + E.slot.astype(str)).to_numpy()
+    cos = np.full((len(keys), len(keys)), -np.inf, np.float32)
+    for k in np.unique(slot):                           # a track has each slot at most once
+        r = np.flatnonzero(slot == k)
+        ix = np.ix_(at[r], at[r])
+        cos[ix] = np.maximum(cos[ix], vec[r] @ vec[r].T)
+    np.fill_diagonal(cos, -np.inf)
+    t0, t1 = T.t_start.loc[keys].to_numpy(), T.t_end.loc[keys].to_numpy()
+    gap = np.maximum(0, np.maximum(t0[:, None], t0[None]) - np.minimum(t1[:, None], t1[None]))
+    cam = T.camera.loc[keys].to_numpy()
+    return {"cos": cos, "gap": gap, "same_camera": cam[:, None] == cam[None], "cow": L.cow_id.loc[keys].to_numpy()}
+
+
+def best_matches(M: dict, where: np.ndarray) -> pd.DataFrame:
+    """Each labelled track against the others allowed by `where`: the rank of its own
+    cow when every cow is scored by her most alike track, and the best cow's lead
+    over the runner-up. Only tracks whose own cow is there with at least one other."""
+    rows, cow = [], M["cow"]
+    for i in range(len(cow)):
+        ok = where[i] & np.isfinite(M["cos"][i])
+        s = pd.Series(M["cos"][i][ok]).groupby(cow[ok]).max().sort_values(ascending=False)
+        if len(s) > 1 and cow[i] in s.index:
+            rows.append((cow[i], s.index.get_loc(cow[i]) + 1, len(s), s.iloc[0] - s.iloc[1]))
+    return pd.DataFrame(rows, columns=["cow", "rank", "n_cows", "margin"])
+
+
+def share_by_cow(hit: pd.Series, cow: pd.Series, draws: int = 2000) -> tuple[float, float, float]:
+    """A share with its 95% interval, resampling whole cows: one cow's tracks are not independent."""
+    g = hit.astype(float).groupby(cow.to_numpy()).agg(["sum", "size"]).to_numpy()
+    pick = np.random.default_rng(0).integers(0, len(g), (draws, len(g)))
+    x = g[pick].sum(axis=1)
+    lo, hi = np.percentile(x[:, 0] / x[:, 1], [2.5, 97.5])
+    return float(hit.mean()), float(lo), float(hi)
+
+
+def auc(same: np.ndarray, diff: np.ndarray) -> float:
+    """Chance that a same-cow pair looks more alike than a different-cow pair."""
+    r = pd.Series(np.concatenate([same, diff])).rank().to_numpy()[:len(same)]
+    return float((r.sum() - len(same) * (len(same) + 1) / 2) / (len(same) * len(diff)))
+
+
+# How alike two hand-labelled tracks look (cosine similarity of their embeddings) when they are
+# the same cow and when they are different cows. The more the two shapes overlap, the harder it is.
+def fig11(R: Report, S: dict, M: dict) -> None:
+    from matplotlib.ticker import MultipleLocator
+    window = S["settings"]["appearance"]["window_s"]
+    up = np.triu(np.isfinite(M["cos"]), 1)
+    same_cow = M["cow"][:, None] == M["cow"][None]
+    near = up & (M["gap"] <= window)
+    panels = [("Same camera", near & M["same_camera"]), ("Two cameras", near & ~M["same_camera"])]
+    edges = np.arange(0.5, 1.0001, 0.02)
+    plt = plt_setup()
+    fig, axes = plt.subplots(1, 2, figsize=(WIDTH, 2.5), sharey=True, gridspec_kw={"wspace": 0.12})
+    rows, num, text = [], {}, []
+    for ax, (name, w) in zip(axes, panels):
+        a, b = M["cos"][w & same_cow], M["cos"][w & ~same_cow]
+        style(ax)
+        ax.set_title(name)
+        ax.set_xlabel("cosine similarity")
+        if not (len(a) and len(b)):
+            continue
+        for v, col, lab in ((b, C_NONE, "different cows"), (a, C1, "same cow")):
+            h = np.histogram(np.clip(v, edges[0], None), edges)[0] / len(v)
+            ax.stairs(h, edges, color=col, fill=True, alpha=0.35 if lab == "same cow" else 0.6, linewidth=0)
+            ax.stairs(h, edges, color=C1 if lab == "same cow" else C_TEXT2, linewidth=1.5, label=lab)
+            rows += [{"cameras": name, "pair": lab, "from": x, "to": y, "share": z} for x, y, z in zip(edges, edges[1:], h)]
+        num[name] = {"auc": auc(a, b), "same_pairs": len(a), "different_pairs": len(b),
+                     "same_median": float(np.median(a)), "different_median": float(np.median(b))}
+        n = num[name]
+        text.append(f"{name}: median {n['same_median']:.2f} for the same cow ({len(a):,} pairs) and {n['different_median']:.2f} "
+                    f"for different cows ({len(b):,} pairs), AUC {n['auc']:.2f}")
+    if not rows:
+        raise Missing("too few labelled tracks close in time to compare")
+    axes[0].set_xlim(edges[0], 1)
+    axes[1].set_xlim(edges[0], 1)
+    axes[0].set_ylim(0)
+    percent_axis(axes[0].yaxis)
+    axes[0].yaxis.set_major_locator(MultipleLocator(0.05))
+    axes[0].set_ylabel("share of pairs")
+    axes[0].legend(loc="upper left")
+    cap = (f"Cosine similarity between the appearance embeddings of two hand-labelled tracks ({run_days(S)}, {len(M['cow'])} tracks, "
+           f"{len(set(M['cow']))} cows) at most {window / 3600:g} h apart, compared in the same pose and light. " + "; ".join(text).replace("; Two", "; two")
+           + ". AUC is the chance that a same-cow pair looks more alike than a different-cow pair; 0.5 is guessing.")
+    R.figure("fig11_similarity", fig, pd.DataFrame(rows), cap, num)
+
+
+# How often the most alike-looking cow is the right one, by how far apart in time the two tracks
+# are and whether they are on the same camera. Grey marks show what guessing would give.
+def fig12(R: Report, S: dict, M: dict) -> None:
+    g, sc = M["gap"], M["same_camera"]
+    groups = [("up to 10 min", sc & (g <= 600)), ("10 min to 1 h", sc & (g > 600) & (g <= 3600)),
+              ("1 to 6 h", sc & (g > 3600) & (g <= 21600)), ("over 6 h", sc & (g > 21600)),
+              ("up to 1 h,\nother camera", ~sc & (g <= 3600))]
+    rows = []
+    for name, w in groups:
+        d = best_matches(M, w)
+        if len(d) < 10:
+            continue
+        r = {"group": name.replace("\n", " "), "label": name, "tracks": len(d), "cows_to_choose_from": d.n_cows.mean(),
+             "guessing": (1 / d.n_cows).mean()}
+        for k, c in ((1, "first"), (3, "top3")):
+            r[c], r[c + "_lo"], r[c + "_hi"] = share_by_cow(d["rank"] <= k, d.cow)
+        rows.append(r)
+    if not rows:
+        raise Missing("too few labelled tracks to compare")
+    D = pd.DataFrame(rows)
+    plt = plt_setup()
+    fig, ax = plt.subplots(figsize=(WIDTH, 2.7))
+    x = np.arange(len(D))
+    for c, col, off, lab in (("first", C1, -0.19, "right cow is the most alike"), ("top3", C3, 0.19, "right cow is in the top 3")):
+        ax.bar(x + off, D[c], 0.35, color=col, label=lab)
+        ax.vlines(x + off, D[c + "_lo"], D[c + "_hi"], color=C_TEXT2, linewidth=1.1)
+        for a, v, hi in zip(x + off, D[c], D[c + "_hi"]):
+            ax.text(a, hi + 0.015, f"{v:.0%}", ha="center", va="bottom", fontsize=8, color=C_TEXT2)
+    ax.hlines(D.guessing, x - 0.42, x + 0.03, color=C_TEXT, linewidth=1.4, linestyle=(0, (2, 1.5)), label="guessing")
+    ax.set_xticks(x, [f"{r.label}\n(n = {r.tracks})" for r in D.itertuples()])
+    ax.set_ylim(0, 1)
+    percent_axis(ax.yaxis)
+    ax.set_ylabel("labelled tracks")
+    ax.set_xlabel("time between the two tracks, on the same camera unless noted")
+    style(ax)
+    ax.legend(loc="lower center", ncol=3, bbox_to_anchor=(0.5, 1.0))
+    cap = (f"Finding a cow by appearance alone ({run_days(S)}). Each hand-labelled track is compared with the other labelled tracks in "
+           "the time range, every cow is scored by her most alike track, and the cows are ranked. On the same camera unless noted: "
+           + "; ".join(f"{r.group}: first {r.first:.0%}, top 3 {r.top3:.0%}, among {r.cows_to_choose_from:.0f} cows on average (guessing {r.guessing:.0%})"
+                       for r in D.itertuples())
+           + ". Lines are 95% intervals, resampling cows. Only tracks whose own cow is among the choices are counted, so a cow "
+             "without a label nearby would do worse.")
+    R.figure("fig12_reid_match", fig, D.drop(columns="label"), cap, {"groups": D.drop(columns="label").to_dict("records")})
+
+
+# What happens when a match only counts if the best cow beats the second best by a clear margin:
+# fewer tracks get a match, but more of the matches are right. The dashed line is the solve's setting.
+def fig13(R: Report, S: dict, M: dict) -> None:
+    cfg = S["settings"]["appearance"]
+    d = best_matches(M, M["same_camera"] & (M["gap"] <= cfg["window_s"]))
+    if len(d) < 10:
+        raise Missing("too few labelled tracks to compare")
+    rows = []
+    for m in np.round(np.arange(0, 0.1001, 0.005), 3):
+        k = d[d.margin >= m]
+        if len(k) >= 10:
+            v, lo, hi = share_by_cow(k["rank"] == 1, k.cow)
+            rows.append({"margin": m, "matched": len(k) / len(d), "n": len(k), "right": v, "lo": lo, "hi": hi})
+    D = pd.DataFrame(rows)
+    plt = plt_setup()
+    fig, ax = plt.subplots(figsize=(WIDTH, 2.6))
+    ax.fill_between(D.margin, D.lo, D.hi, color=C1, alpha=0.18, linewidth=0)
+    ax.plot(D.margin, D.right, color=C1, linewidth=2, label="matches that are right")
+    ax.plot(D.margin, D.matched, color=C2, linewidth=2, label="tracks that get a match")
+    ax.axvline(cfg["min_margin"], color=C_TEXT2, linewidth=1, linestyle=(0, (3, 2)))
+    k = d[d.margin >= cfg["min_margin"]]
+    right = int((k["rank"] == 1).sum())
+    ax.text(cfg["min_margin"] + 0.001, 0.5, "used in the solve", fontsize=8, color=C_TEXT2, va="center")
+    ax.set_xlim(0, D.margin.max())
+    ax.set_ylim(0, 1)
+    percent_axis(ax.yaxis)
+    ax.set_xlabel("lead asked of the best cow over the second best (cosine similarity)")
+    style(ax)
+    ax.legend(loc="lower center", ncol=2, bbox_to_anchor=(0.5, 1.0))
+    cap = (f"Appearance matches on one camera within {cfg['window_s'] / 3600:g} h ({run_days(S)}, {len(d)} hand-labelled tracks), "
+           f"against the lead the best cow must have over the second best. With no lead asked, {(d['rank'] == 1).mean():.0%} of matches are right. "
+           + (f"At the solve's setting ({cfg['min_margin']:g}), {right} of {len(k)} are right ({right / len(k):.0%}) and {len(k) / len(d):.0%} "
+              "of tracks get a match. " if len(k) else "")
+           + "The band is a 95% interval, resampling cows.")
+    R.figure("fig13_reid_margin", fig, D, cap, {"tracks": len(d), "matched_at_setting": len(k), "right_at_setting": right})
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Tables
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1158,7 +1378,8 @@ def table2(R: Report, V: pd.DataFrame, logs: pd.DataFrame, S: dict | None, other
 
 ITEMS = {"1": "fig01_coverage", "2": "fig02_pose_keypoints", "3": "fig03_posture_confusion", "4": "fig04_track_length",
          "5": "fig05_tracks_by_hour", "6": "fig06_funnel", "7": "fig07_stitching_gain", "8": "fig08_identity",
-         "9": "fig09_name_reach", "10": "fig10_link_errors", "t1": "table1_models", "t2": "table2_processing"}
+         "9": "fig09_name_reach", "10": "fig10_link_errors",
+         "11": "fig11_similarity", "12": "fig12_reid_match", "13": "fig13_reid_margin", "t1": "table1_models", "t2": "table2_processing"}
 
 
 def parse_only(text: str | None) -> list[str]:
@@ -1179,7 +1400,7 @@ def main() -> int:
     ap.add_argument("--out", default=str(DEFAULT_OUT), help="default %(default)s")
     ap.add_argument("--summaries", default=str(DEFAULT_SUMMARIES), help="default %(default)s")
     ap.add_argument("--inputs", help="folder with the logs and file lists (default <out>/inputs)")
-    ap.add_argument("--run", help="solve run for figures 6–10: id or folder (default: the newest)")
+    ap.add_argument("--run", help="solve run for figures 6–13: id or folder (default: the newest)")
     ap.add_argument("--runs", default=str(im.DEFAULT_RUNS), help="default %(default)s")
     ap.add_argument("--compare", metavar="RUN", help="a second solve run: adds how alike the two are to table 2")
     ap.add_argument("--clock", choices=("stretched", "stored"), default="stretched", help="figure 5 times, see above")
@@ -1215,7 +1436,8 @@ def main() -> int:
 
     S = other = hold = links = None
     run_error = ""
-    if set(todo) & {"6", "7", "8", "9", "10", "t2"}:
+    from_run = {"6", "7", "8", "9", "10", "11", "12", "13"}
+    if set(todo) & (from_run | {"t2"}):
         try:
             S = im.load_run(im.resolve_run(args.run, Path(args.runs).expanduser()))
             LN = im.label_nodes(S["labels"], S["identity_assignments"])
@@ -1237,15 +1459,24 @@ def main() -> int:
             tracks = load_tracks(sessions, V, args.clock)
         return tracks
 
+    reid: dict = {}
+
+    def alike() -> dict:
+        if not reid:
+            reid.update(label_similarity(S, sessions))
+        return reid
+
     make = {"1": lambda: fig01(R, V, inputs), "2": lambda: fig02(R, args), "3": lambda: fig03(R, args.out),
             "4": lambda: fig04(R, raw_tracks(), V), "5": lambda: fig05(R, raw_tracks(), V, args.clock),
             "6": lambda: fig06(R, S), "7": lambda: fig07(R, S), "8": lambda: fig08(R, S, hold),
-            "9": lambda: fig09(R, S, hold), "10": lambda: fig10(R, S, links), "t1": lambda: table1(R, args),
+            "9": lambda: fig09(R, S, hold), "10": lambda: fig10(R, S, links),
+            "11": lambda: fig11(R, S, alike()), "12": lambda: fig12(R, S, alike()),
+            "13": lambda: fig13(R, S, alike()), "t1": lambda: table1(R, args),
             "t2": lambda: table2(R, V, logs, S, other)}
     failed = []
     for k in todo:
         try:
-            if S is None and k in ("6", "7", "8", "9", "10"):
+            if S is None and k in from_run:
                 raise Missing(run_error)
             make[k]()
         except Missing as e:
