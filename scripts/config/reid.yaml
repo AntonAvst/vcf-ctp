@@ -1,0 +1,41 @@
+# reid.yaml: settings of scripts/reid/ (appearance embedding: crops, LoRA training, evaluation).
+# Kept apart from the frozen params.yaml. A copy goes into every run folder.
+
+crops:
+  per_track: 40            # frames taken from each labelled track, spread evenly in time
+  window_s: 600            # only this close to the labelled frame: the further away, the likelier
+                           #   that the tracker has swapped cows without anyone noticing
+  min_step_s: 2.0          # frames closer than this look the same
+  min_quality: 0.25        # appearance_quality weight (box size, frame edge)
+  max_overlap: 0.30        # skip a frame when another cow's box covers more of this box than this
+  mask_min_iou: 0.60       # the detector's box must match the stored box, else the frame is skipped
+  jpeg_quality: 95
+
+split:
+  folds: 3                 # whole cows: a fold's cows are never seen in its training
+  seed: 0                  # the held-out tracks come from identity.yaml (labels.holdout_*), so
+                           #   they are the same ones the identity solve is tested on
+
+lora:
+  rank: 8
+  alpha: 16
+  dropout: 0.1
+  out_dim: 128             # same width as today's embedding, so the stored format stays the same
+
+train:
+  steps: 600
+  cows_per_batch: 8
+  crops_per_cow: 8         # from at least two tracks, and two cameras when the cow has them
+  lr: 0.0005
+  weight_decay: 0.01
+  warmup: 50
+  temperature: 0.1
+  # No left-right flip on purpose: a Holstein's two sides carry different patterns.
+
+evaluate:
+  window_s: 3600           # as identity.yaml appearance.window_s
+  margin: 0.05             # as identity.yaml appearance.min_margin
+  precision: 0.95          # "share named" is read at this precision, so that embeddings with
+                           #   different cosine scales can be compared
+  whiten_reg: 0.1
+  bootstrap: 300

@@ -1194,7 +1194,7 @@ def fig11(R: Report, S: dict, M: dict) -> None:
 
 
 # How often the most alike-looking cow is the right one, by how far apart in time the two tracks
-# are and whether they are on the same camera. Grey marks show what guessing would give.
+# are and whether they are on the same camera.
 def fig12(R: Report, S: dict, M: dict) -> None:
     g, sc = M["gap"], M["same_camera"]
     groups = [("up to 10 min", sc & (g <= 600)), ("10 min to 1 h", sc & (g > 600) & (g <= 3600)),
@@ -1205,8 +1205,7 @@ def fig12(R: Report, S: dict, M: dict) -> None:
         d = best_matches(M, w)
         if len(d) < 10:
             continue
-        r = {"group": name.replace("\n", " "), "label": name, "tracks": len(d), "cows_to_choose_from": d.n_cows.mean(),
-             "guessing": (1 / d.n_cows).mean()}
+        r = {"group": name.replace("\n", " "), "label": name, "tracks": len(d), "cows_to_choose_from": d.n_cows.mean()}
         for k, c in ((1, "first"), (3, "top3")):
             r[c], r[c + "_lo"], r[c + "_hi"] = share_by_cow(d["rank"] <= k, d.cow)
         rows.append(r)
@@ -1221,17 +1220,16 @@ def fig12(R: Report, S: dict, M: dict) -> None:
         ax.vlines(x + off, D[c + "_lo"], D[c + "_hi"], color=C_TEXT2, linewidth=1.1)
         for a, v, hi in zip(x + off, D[c], D[c + "_hi"]):
             ax.text(a, hi + 0.015, f"{v:.0%}", ha="center", va="bottom", fontsize=8, color=C_TEXT2)
-    ax.hlines(D.guessing, x - 0.42, x + 0.03, color=C_TEXT, linewidth=1.4, linestyle=(0, (2, 1.5)), label="guessing")
     ax.set_xticks(x, [f"{r.label}\n(n = {r.tracks})" for r in D.itertuples()])
     ax.set_ylim(0, 1)
     percent_axis(ax.yaxis)
     ax.set_ylabel("labelled tracks")
     ax.set_xlabel("time between the two tracks, on the same camera unless noted")
     style(ax)
-    ax.legend(loc="lower center", ncol=3, bbox_to_anchor=(0.5, 1.0))
+    ax.legend(loc="lower center", ncol=2, bbox_to_anchor=(0.5, 1.0))
     cap = (f"Finding a cow by appearance alone ({run_days(S)}). Each hand-labelled track is compared with the other labelled tracks in "
            "the time range, every cow is scored by her most alike track, and the cows are ranked. On the same camera unless noted: "
-           + "; ".join(f"{r.group}: first {r.first:.0%}, top 3 {r.top3:.0%}, among {r.cows_to_choose_from:.0f} cows on average (guessing {r.guessing:.0%})"
+           + "; ".join(f"{r.group}: first {r.first:.0%}, top 3 {r.top3:.0%}, among {r.cows_to_choose_from:.0f} cows on average"
                        for r in D.itertuples())
            + ". Lines are 95% intervals, resampling cows. Only tracks whose own cow is among the choices are counted, so a cow "
              "without a label nearby would do worse.")

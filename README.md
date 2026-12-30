@@ -214,6 +214,16 @@ Reconcile thresholds are no longer passed by `track_and_dump.py` — reconcile r
   - `--solo` turns the queue off (only when no other machine is tracking). Zips and local sources are never coordinated.
 - **Session summary:** after a video is tracked and before its local outputs are deleted, the runner runs `summarize_session.py <outdir> --upload` (same worker slot, own process, log appended to the video's log). A failed summary never fails the video; redo it later with `summarize_session.py --from-drive all`. `--no-summary` turns it off.
 
+### `heal_switches.py` — find and undo tracker ID switches (proof of concept)
+
+Finds the moments where a raw track jumps to another cow, cuts it there and re-pairs the pieces by appearance. The whole-track check in `summarize_session.py` (`split_gap`, `split_t`) sees at most one switch and needs each cow to hold ≥ 25% of the track; this one compares the 5 s before and after **every** moment. It reads the raw per-frame outputs (`tracks.db`, `embeds_part*`, `kps_part*`), not the summaries. Not used by `solve_identities.py` yet.
+
+- **Detect:** a candidate has an embedding jump (1 − cosine) ≥ 0.10 that also holds over 15 s (≥ 0.08). A left/right facing flip lowers the jump needed by up to 0.03; it never triggers alone.
+- **Heal:** pieces within 2.5 box sizes and 2 s are re-paired only if that beats the tracker's own pairing by ≥ 0.05 cosine: `exchange` (two tracks swap tails) or `relink` (joined to a track that starts or ends there). No partner: `split` if the jump is ≥ 0.15 and sudden (`sharp` ≥ 0.6), else `none`.
+- **Run:** `python3 heal_switches.py <session_dir>` or `--from-drive <session_id>` (about 3 GB for a 9.5-h session, deleted afterwards unless `--keep`). `--set name=value` changes a setting.
+- **Output:** `switch_events.csv`, `track_pieces.csv` (`temp_id, t0, t1 → healed_id`), `heal.json`. The tracks are never changed.
+- **Test (29 Dec):** artificial swaps between real tracks, 6 clips of 13–17 Jul kept out of tuning: 254 of 259 swaps fully undone, 245 of 259 with the two cows blended for 3 s around the swap. The whole-track check found 37% of them. Real switches are not measured yet.
+
 ### `identity_labels.py` — hand labels for the identity module
 
 Which cow a raw track `(session_id, temp_id)` is. One CSV per session, `identity/labels/<sid>.csv` on Drive: `session_id, temp_id, cow_id, action (set|clear), frame_index, labelled_at, labeller, note`. Append-only: the latest row per track wins, and merging copies is a union of rows, so labels saved offline or on another machine are never lost. Written by `display_tracks.py`, read by `solve_identities.py` (anchors + held-out test set). `python3 identity_labels.py` summarises every session's labels on Drive; `--session SID` lists one session's; `--check` (with or without `--session`) lists labels whose cow is not in the group on that session's day — likely typos.
@@ -253,6 +263,17 @@ Cross-camera appearance, 12 Jul (802 labelled tracks with one cow each, 30 cows;
 Read-only check against the hand labels, run on the synced summaries (`python3 zone_check.py --days 2026-07-12`; `--labels DIR` for a local copy, `--summaries DIR`). For each camera pair with a shared zone (`params.yaml camera_topology`) and each pair of their sessions that overlap in time, it reports: **overlap**: seconds in which the same labelled cow is visible on both cameras at once, anywhere in the picture, by clock offset (−15 … +15 min), where those spots are, how much of it the shared zones cover, and the longest such pairs to check by eye; **seen together**: labelled tracks inside the zone on both cameras at the same second, how often they are the same cow, the solve's current rule (≥ 30 s with exactly one track in the zone on each camera), at offset 0 and at the overlap's offset; **position map**: a homography between the two pictures (bottom-middle of the box) fitted on the seconds in which one labelled cow is on both cameras; the clock offset (−10 … +10 min) is where a map fitted on the other cows places each cow's moving seconds best; then, leaving one cow out at a time, her tracks inside the zone are mapped to the other camera and the nearest track there (within one box size, voted over the seconds) is checked against the label, both ways, with 'clear' = ≥ 2× the runner-up; **handover**: a labelled track ending in the zone on one camera and the nearest track starting in the zone on the other within −30 … +120 s.
 
 12 Jul results (23 Dec). **Cam 26 ↔ 38**: the area the cameras share is real and mostly inside the zones: in the afternoon, 80% / 99% of the seconds in which one labelled cow is on both cameras fall inside them, and the same cow sits at the same spots again an hour later. Being seen together in the zones means little: with a median of 3 and 8 tracks in the zones at once, labelled pairs there are the same cow 6–11% of the time, about chance, and the solve's rule (one track on each camera) holds in 0.4–2% of seconds, so it fired once all day, wrongly. Handovers: the nearest labelled start is the same cow 4 of 29 times. Position map (clock offset from moving cows: +0 s in the afternoon, +120 s in the morning, both weak minima; leave one cow out): clear matches right 22 of 37 (59%) cam 38 → 26 and 21 of 62 (34%) cam 26 → 38 in the afternoon, 0 of 16 and 2 of 21 in the morning; the map misplaces moving cows by 0.6–0.9 box sizes, and in cam 38's far, flattened top a box size covers several cows on cam 26. **Cam 33 ↔ 38**: the zones are nearly empty (on cam 33, 2,336 s of 9.1 h in the afternoon); the few seconds with one labelled cow on both cameras fall outside them and no map fits them, so they are more likely label mistakes. **Decision**: below the 85% bar set beforehand, so no cross-camera link is built on zones or positions; the solve keeps identities within each camera, and cross-camera identity is reported as a limitation (with appearance, above).
+
+### `reid/` — LoRA fine-tuning of the appearance embedding
+
+Trains the embedding on the hand-labelled tracks and tests whether it tells cows apart better than today's (MobileNetV3-small + frozen projection). Settings: `config/reid.yaml` (copied into every run). Run it in Colab with `reid/lora_on_colab.ipynb`; results go to `vcf_ctp_data/reid/` on Drive.
+
+- **`build_crops.py`** — up to 40 frames per labelled track, within 10 min of the labelled frame, cut from the video exactly as the tracker cuts them (margin, black background from the frozen detector's outline). Leaves out the far side of a switched track, small or cut-off boxes, and boxes another cow covers by more than 30%. One parquet per session in `reid/crops/`; `--plan-only` counts without reading video.
+- **`train_lora.py`** — LoRA (rank 8) on today's network and on DINOv2 ViT-S/14, supervised contrastive loss. Pairs come from different tracks of a cow, and different cameras where she has them. No left-right flip: a Holstein's two sides differ. Two tests on the same track pairs for every method: **new cows** (3 folds of whole cows, never seen in training; for choosing settings) and **held-out** (`--final`; the identity solve's own held-out tracks against its anchors; look once). Reports AUC, how often the right cow comes first, and the share of tracks named at 95% precision, each against today's embedding with 95% intervals over cows.
+- **`current+linear`** is a control: today's vectors re-weighted by a small matrix fitted on the training cows, with no network training. LoRA has to beat it too.
+- The solve does not use the new embedding yet: that needs every track re-embedded from video, and new cosine thresholds in `identity.yaml`.
+
+First numbers, from the stored 12 Jul track vectors (29 Dec; no video needed; anchor tracks of 30 cows, pairs ≤ 1 h apart, 3 folds of cows not used for the fit): `current+linear` against `current` raises AUC from 0.78 to 0.85 on one camera (change 95% interval 0.05–0.09) and from 0.62 to 0.73 across cameras (0.07–0.17); the right cow comes first 78% instead of 70% of the time, and 62% instead of 46%. Across cameras a name is still too unsure to use. These percentages are among about 10 cows a fold, so they are higher than the 62% / 29% measured among all 30.
 
 ### `build_cow_timeline.py` — cow × window table for the calving model
 
@@ -307,6 +328,7 @@ Predicts, from data that ends h hours before a calving (24 to 1), the risk that 
 | `baselines_calving.py` | B0–B3: outcome rate, logistic regression, gradient boosting, refitted per cutoff |
 | `evaluate_calving_model.py` | tables, bootstrap intervals, figures, `summary.md`; `--compare` an earlier run |
 | `record_only_model.py` | assisted and twin risk from the herd record alone, on every calving in the ledger → `runs/record_only/` |
+| `restlessness_test.py` | counts switches between active and quiet before calving, against the cow's own earlier days, and tests them next to B1 and B2 → `<run>/restlessness/` |
 | `model_common.py` | settings, folds, scaling, run folders |
 
 ```
@@ -320,6 +342,8 @@ python3 evaluate_calving_model.py --run first
 python3 evaluate_calving_model.py --run second --compare first
 # separate from the runs above: needs only the ledger, under a minute
 python3 record_only_model.py
+# needs only the windows file, under a minute
+python3 restlessness_test.py --run first
 ```
 
 **In Google Colab:** `scripts/model/train_on_colab.ipynb` runs all of the above, from the collar exports to the figures, without rclone: it mounts Drive, clones this repo and keeps every result in `vcf_ctp_data/model/` ([open it](https://colab.research.google.com/github/AntonAvst/vcf-ctp/blob/main/scripts/model/train_on_colab.ipynb)). After a disconnect, Run all continues where it stopped. Each run there keeps its own copy of its windows file, so a new timeline only needs a new `RUN` name. For vision, the solve run's folder on Drive (`identity/runs/<run>/`) must hold `timeline/cow_timeline.parquet` and `run.json`; without a timeline there, the notebook uses `vcf_ctp_data/model/calving_windows.npz` if it is newer than the collar grid.
@@ -372,7 +396,7 @@ One run makes 13 figures and 2 tables, each from whatever input is there, and sa
 | `fig09_name_reach` | held-out result by time to the nearest label of the same cow | a solve run with labels |
 | `fig10_link_errors` | wrong-link rate by type, crowded or not | a solve run with labels |
 | `fig11_similarity` | embedding cosine of same-cow and different-cow pairs of hand-labelled tracks ≤ 1 h apart, on one camera and across two (AUC in the caption) | a solve run with labels, `--sync` |
-| `fig12_reid_match` | how often the most alike cow, or one of the top 3, is the right one, by time apart and camera, next to guessing | as above |
+| `fig12_reid_match` | how often the most alike cow, or one of the top 3, is the right one, by time apart and camera | as above |
 | `fig13_reid_margin` | matches that are right and tracks that get one, against the lead asked over the second-best cow | as above |
 | `table1_models` | mAP of boxes, masks and keypoints: the scores stored in `best.pt` at training, or re-measured with `--det-data` / `--pose-data` | model files |
 | `table2_processing` | videos, hours, speed per machine, failures, missing video time; `--compare RUN_B` adds how many units two solve runs agree on | `--sync` |
@@ -1138,6 +1162,7 @@ raw_data/videos/                            # LOCAL ONLY — never synced
   - [x] `solve_identities.py` part 1 — stitching (short + still), noise filter, duplicates, constraint statistics; run folders with decision tables and `run.json`
   - [x] `solve_identities.py` part 2 — hand-label, appearance and collar anchors, spread both ways in time under the constraints, collar check of joined stretches; held-out hand labels by track or by cow
   - [x] Pen filter — exclusion zones per camera and a minimum box size, before stitching (`pen_filter:`)
+  - [ ] `heal_switches.py` — proof of concept written, tested on artificial swaps; check on 12 Jul sessions against the hand labels, then decide whether the solve uses it
   - [ ] Collar rounds on real collar data (12 Jul): keep them if they confirm or name stretches, else `collar.stretch_rounds: 0`
   - [x] Stitching error rate — measured from the hand labels in `identity_metrics.py` (replaces checking `audit_stitches.csv` by eye)
   - [x] `build_cow_timeline.py` — cow × window timeline with `modality_mask` for the model (feature registry; vision features from the summaries only — keypoint geometry would need new summaries)
