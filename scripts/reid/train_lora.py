@@ -2,8 +2,8 @@
 """
 train_lora.py: LoRA fine-tuning of the appearance embedding on the labelled crops, and its test.
 
-LoRA keeps the pretrained network frozen and trains only small added matrices (about 1-3% of the
-weights), which is what 30 cows can support. The loss pulls crops of one cow from different tracks
+LoRA keeps the pretrained network frozen and trains only small added matrices (3% of DINOv2's
+weights, 9% of MobileNet's), which is what 30 cows can support. The loss pulls crops of one cow from different tracks
 together and pushes other cows away (supervised contrastive). Crops of the same track are never
 used as a pair: they are nearly the same picture.
 
@@ -48,6 +48,21 @@ from reid_common import log
 METHODS = ["current", "current+linear", "dinov2", "dinov2+linear", "lora-mobilenet", "lora-dinov2"]
 
 
+def track_table(C: pd.DataFrame) -> pd.DataFrame:
+    """One row per labelled track, in the order of the rows of z_*.npz."""
+    T = (C.groupby("key", sort=True)
+         .agg(cow_id=("cow_id", "first"), camera=("camera", "first"), night=("night", "mean"),
+              held_out=("held_out", "first"), t_start=("t_start", "first"), t_end=("t_end", "first"),
+              crops=("q", "size")).reset_index())
+    T["night"] = T.night > 0.5
+    return T
+
+
+def crops_stamp(C: pd.DataFrame) -> str:
+    """Tells whether a z_*.npz belongs to these crops."""
+    return f"{len(C)}_{int(C.frame_index.sum())}"
+
+
 def load_crops(folder: Path) -> tuple[pd.DataFrame, pd.DataFrame, torch.Tensor]:
     """(crops, tracks, images as uint8 N x 3 x 224 x 224, resized as the tracker does)."""
     import cv2
@@ -66,11 +81,7 @@ def load_crops(folder: Path) -> tuple[pd.DataFrame, pd.DataFrame, torch.Tensor]:
         X[i] = torch.from_numpy(cv2.cvtColor(im, cv2.COLOR_BGR2RGB)).permute(2, 0, 1)
     with ThreadPoolExecutor(8) as ex:
         list(ex.map(one, range(len(jpg))))
-    T = (C.groupby("key", sort=True)
-         .agg(cow_id=("cow_id", "first"), camera=("camera", "first"), night=("night", "mean"),
-              held_out=("held_out", "first"), t_start=("t_start", "first"), t_end=("t_end", "first"),
-              crops=("q", "size")).reset_index())
-    T["night"] = T.night > 0.5
+    T = track_table(C)
     C["track"] = C.key.map(dict(zip(T.key, T.index)))
     log(f"{len(C):,} crops, {len(T)} tracks ({int(T.held_out.sum())} held out), {T.cow_id.nunique()} cows")
     return C, T, X
@@ -249,7 +260,7 @@ def main() -> None:
     q, trk, cow = C.q.to_numpy(float), C.track.to_numpy(), T.cow_id.to_numpy()
     held = T.held_out.to_numpy(bool)
     pre = not a.random_weights
-    stamp = f"{len(C)}_{int(C.frame_index.sum())}"       # a cached part is only for these crops
+    stamp = crops_stamp(C)                               # a cached part is only for these crops
 
     def cached(name, fn):
         f = out / f"z_{name}.npz"

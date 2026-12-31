@@ -39,3 +39,9 @@ evaluate:
                            #   different cosine scales can be compared
   whiten_reg: 0.1
   bootstrap: 300
+
+embed:                     # embed_tracks.py: new vectors for every track of a session
+  every_s: 5               # one crop per track this often (the tracker embeds 8 a second)
+  min_crops: 4             # ...but at least this many for every track and pose slot that the solve
+                           #   compares (min_eff effective frames)
+  min_eff: 10.0            # as identity.yaml min_eff_frames_for_cos and appearance.min_eff

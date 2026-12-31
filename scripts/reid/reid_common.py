@@ -29,6 +29,7 @@ def log(msg: str) -> None:
 def load_config(path=None) -> dict:
     cfg = yaml.safe_load(Path(path or DEFAULT_CONFIG).read_text(encoding="utf-8"))
     ref = yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    cfg.setdefault("embed", ref["embed"])            # runs from before embed_tracks.py do not have it
     for part in ref:
         if set(cfg.get(part, {})) != set(ref[part]):
             raise SystemExit(f"{path}: {part}: keys differ from {DEFAULT_CONFIG}: "
@@ -176,6 +177,20 @@ def merge_lora(model):
             if type(c).__name__ == "LoRA":
                 setattr(m, name, c.merged())
     return model
+
+
+def load_trained(path, pretrained: bool = True):
+    """The network saved by train_lora.py --final, with LoRA merged into its weights."""
+    import torch
+    d = torch.load(path, map_location="cpu", weights_only=False)
+    lo = d["settings"]["lora"]
+    model = build_embedder(d["backbone"], lo["out_dim"], pretrained)
+    add_lora(model, d["backbone"], lo["rank"], lo["alpha"], lo["dropout"])
+    want = set(lora_state(model))
+    if want != set(d["lora"]):
+        raise SystemExit(f"{path}: its LoRA layers do not fit {d['backbone']} here")
+    model.load_state_dict(d["lora"], strict=False)
+    return merge_lora(model).eval(), d
 
 
 # ── Scoring ───────────────────────────────────────────────────────────────────

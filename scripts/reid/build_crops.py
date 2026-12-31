@@ -150,8 +150,9 @@ def plan(db: Path, summary: Path, labels: pd.DataFrame, sid: str, c: dict) -> tu
     return P, drop
 
 
-def cut(video: Path, P: pd.DataFrame, detector, c: dict, drop: dict) -> pd.DataFrame:
-    """Reads the video from the start, as the tracker did (a seek can land on another frame)."""
+def read_crops(video: Path, P: pd.DataFrame, detector, c: dict, drop: dict):
+    """Yields (row of P, crop as the tracker's embedder gets it: background black). Reads the video
+    from the start, as the tracker did (a seek can land on another frame)."""
     import cv2
     params = config.params()
     m = params.embedder.crop_margin
@@ -159,7 +160,7 @@ def cut(video: Path, P: pd.DataFrame, detector, c: dict, drop: dict) -> pd.DataF
     if not cap.isOpened():
         raise SystemExit(f"cannot open {video}")
     by_frame = dict(tuple(P.groupby("frame_index")))
-    last, k, jpgs, t_log = max(by_frame), -1, {}, time.time()
+    last, k, n, t_log = max(by_frame), -1, 0, time.time()
     drop["detector_lost_box"] = 0
     while k < last:
         if not cap.grab():
@@ -167,7 +168,7 @@ def cut(video: Path, P: pd.DataFrame, detector, c: dict, drop: dict) -> pd.DataF
             break
         k += 1
         if time.time() - t_log > 60:
-            log(f"  frame {k:,} of {last:,}, {len(jpgs):,} crops")
+            log(f"  frame {k:,} of {last:,}, {n:,} crops")
             t_log = time.time()
         rows = by_frame.get(k)
         if rows is None:
@@ -192,14 +193,29 @@ def cut(video: Path, P: pd.DataFrame, detector, c: dict, drop: dict) -> pd.DataF
             cv2.fillPoly(mask, [np.asarray(polys[j]).astype(np.int32)], 1)
             crop = frame[y1:y2, x1:x2].copy()
             crop[mask[y1:y2, x1:x2] == 0] = 0
-            ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, int(c["jpeg_quality"])])
-            if ok:
-                jpgs[r.Index] = buf.tobytes()
+            n += 1
+            yield r.Index, crop
     cap.release()
+
+
+def cut(video: Path, P: pd.DataFrame, detector, c: dict, drop: dict) -> pd.DataFrame:
+    import cv2
+    jpgs = {}
+    for i, crop in read_crops(video, P, detector, c, drop):
+        ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, int(c["jpeg_quality"])])
+        if ok:
+            jpgs[i] = buf.tobytes()
     out = P.loc[sorted(jpgs)].copy()
     out["jpg"] = [jpgs[i] for i in out.index]
     drop["crops"] = len(out)
     return out.reset_index(drop=True)
+
+
+def find_videos(data: Path, sids) -> dict[str, Path]:
+    """session id → its video in raw_data/videos/<day>/."""
+    days = {f"{s.split('_S')[1][:4]}-{s.split('_S')[1][4:6]}-{s.split('_S')[1][6:8]}" for s in sids}
+    return {make_session_id(str(v)): v for day in sorted(days)
+            for v in (data / "raw_data" / "videos" / day).glob("*") if v.suffix.lower() in VIDEO_EXT}
 
 
 def yolo_detector(weights: str):
@@ -237,13 +253,7 @@ def main() -> None:
     out = a.out / "crops"
     out.mkdir(parents=True, exist_ok=True)
     a.tmp.mkdir(parents=True, exist_ok=True)
-    videos = {}
-    if not a.plan_only:
-        days = {f"{s.split('_S')[1][:4]}-{s.split('_S')[1][4:6]}-{s.split('_S')[1][6:8]}" for s in sids}
-        for day in days:
-            for v in (a.data / "raw_data" / "videos" / day).glob("*"):
-                if v.suffix.lower() in VIDEO_EXT:
-                    videos[make_session_id(str(v))] = v
+    videos = {} if a.plan_only else find_videos(a.data, sids)
     detector, total = None, {}
     for sid in sids:
         dest = out / f"{sid}.parquet"

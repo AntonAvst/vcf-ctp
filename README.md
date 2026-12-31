@@ -271,7 +271,20 @@ Trains the embedding on the hand-labelled tracks and tests whether it tells cows
 - **`build_crops.py`** — up to 40 frames per labelled track, within 10 min of the labelled frame, cut from the video exactly as the tracker cuts them (margin, black background from the frozen detector's outline). Leaves out the far side of a switched track, small or cut-off boxes, and boxes another cow covers by more than 30%. One parquet per session in `reid/crops/`; `--plan-only` counts without reading video.
 - **`train_lora.py`** — LoRA (rank 8) on today's network and on DINOv2 ViT-S/14, supervised contrastive loss. Pairs come from different tracks of a cow, and different cameras where she has them. No left-right flip: a Holstein's two sides differ. Two tests on the same track pairs for every method: **new cows** (3 folds of whole cows, never seen in training; for choosing settings) and **held-out** (`--final`; the identity solve's own held-out tracks against its anchors; look once). Reports AUC, how often the right cow comes first, and the share of tracks named at 95% precision, each against today's embedding with 95% intervals over cows.
 - **`current+linear`** is a control: today's vectors re-weighted by a small matrix fitted on the training cows, with no network training. LoRA has to beat it too.
-- The solve does not use the new embedding yet: that needs every track re-embedded from video, and new cosine thresholds in `identity.yaml`.
+- **`embed_tracks.py`** — new vectors for every track of a day, with no re-tracking: one crop per track every 5 s (at least 4 for every track and pose slot the solve compares), cut from the video like the training crops and averaged by `summarize_session.py`'s own code. Writes copies of the summary folders to `reid/summaries/<run>/`; only `track_embeds.parquet` differs, and `n_eff` stays that of the full tracks. Finished sessions are skipped.
+- **`cosine_thresholds.py`** — `identity.yaml` for the new vectors → `reid/runs/<run>/identity_lora-dinov2.yaml`. The cosine limits move to the value that lets through the same share of true pairs as today, `appearance.min_margin` to 95% right names, `switch_min_gap` to as many cut tracks as today. Set on cows never seen in training; held-out tracks are not used. The solve needs both: the new summaries with the old thresholds would refuse about 11% of true pairs, against 1% today.
+
+To solve 12 Jul with the new embedding, from `scripts/`, after steps 5 and 6 of the notebook:
+
+```
+R=$(python3 -c "import drive_manager as d; print(d.DRIVE_ROOT)")/reid; W=~/thesis_workspace/identity
+rclone copy "$R/summaries/first" $W/summaries_lora_first
+rclone copy "$R/runs/first/identity_lora-dinov2.yaml" $W/
+python3 solve_identities.py --days 2026-07-12                          # today's embedding, same code
+python3 solve_identities.py --days 2026-07-12 --summaries $W/summaries_lora_first --settings $W/identity_lora-dinov2.yaml
+```
+
+Result of run `first` (31 Dec, 12 Jul only; today → LoRA on DINOv2). Cows never seen in training: AUC 0.77 → 0.90 on one camera, 0.62 → 0.86 across; tracks named at 95% precision 34% → 70% and 1% → 14%. Held-out tracks of labelled cows: AUC 0.74 → 0.98 and 0.62 → 0.97; named 22% → 79% and 1% → 43%.
 
 First numbers, from the stored 12 Jul track vectors (29 Dec; no video needed; anchor tracks of 30 cows, pairs ≤ 1 h apart, 3 folds of cows not used for the fit): `current+linear` against `current` raises AUC from 0.78 to 0.85 on one camera (change 95% interval 0.05–0.09) and from 0.62 to 0.73 across cameras (0.07–0.17); the right cow comes first 78% instead of 70% of the time, and 62% instead of 46%. Across cameras a name is still too unsure to use. These percentages are among about 10 cows a fold, so they are higher than the 62% / 29% measured among all 30.
 
